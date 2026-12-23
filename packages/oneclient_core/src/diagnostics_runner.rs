@@ -17,17 +17,18 @@ use oneclient_diagnostics::{
     ApiComparisonScope, AutoLoadRoute, AutoLoadStrategy, BENCHMARK_WORLD_FOLDER, BenchmarkMode,
     BenchmarkPass, BenchmarkPassKind, BenchmarkPassResult, BenchmarkPlan, BenchmarkRunConfig,
     BenchmarkSequencer, BottleneckInsight, ConfigScanReport, CustomPassSpec, DiagnosticPayload,
-    EnvironmentAudit, GraphicsApiPlan, GraphicsApiTestToggle, HardwareProfile, LauncherSource,
-    ModEntry, PayloadFormat, PublishOutcome, RamAllocationStatus, SparkTelemetrySummary,
-    VulkanToggleMechanism, WorldInjectionSource, apply_fabric_dependency_overrides,
-    build_benchmark_plan, classify_mod, cleanup_benchmark_agent, cleanup_legacy_autojoin,
-    copy_to_clipboard, discover_mods_in_dir, force_remove_injected_world_dir,
+    DiagnosticScenario, EnvironmentAudit, GraphicsApiPlan, GraphicsApiTestToggle, HardwareProfile,
+    LauncherSource, ModEntry, PayloadFormat, PublishOutcome, RamAllocationStatus,
+    SparkTelemetrySummary, VulkanToggleMechanism, WorldInjectionSource,
+    apply_fabric_dependency_overrides, build_benchmark_plan, classify_mod, cleanup_benchmark_agent,
+    cleanup_legacy_autojoin, copy_to_clipboard, discover_diagnostic_scenarios,
+    discover_mods_in_dir, force_remove_injected_world_dir, import_staged_recording,
     inject_benchmark_world_with_versions_dir, inspect_mod_jars_parallel, is_benchmark_pinned_mod,
-    is_vulkanmod_entry, prepare_legacy_autojoin, prepare_pass_benchmark_agent_with_spark,
-    read_pass_telemetry, redact_sensitive_paths, refresh_environment_audit_opt_in,
-    resolve_auto_load_route, resolve_graphics_api_plan, resolve_world_version_spec,
-    run_environment_audit_opt_in, sanitize_profile_jvm_args, scan_standard_launchers,
-    scrape_instance_dir, upload_to_mclogs,
+    is_vulkanmod_entry, prepare_legacy_autojoin, prepare_pass_benchmark_agent_full,
+    prepare_recording_benchmark_agent, read_pass_telemetry, redact_sensitive_paths,
+    refresh_environment_audit_opt_in, resolve_auto_load_route, resolve_graphics_api_plan,
+    resolve_world_version_spec, run_environment_audit_opt_in, sanitize_profile_jvm_args,
+    scan_standard_launchers, scrape_instance_dir, upload_to_mclogs,
 };
 use oneclient_events::Signal;
 use serde::{Deserialize, Serialize};
@@ -211,6 +212,7 @@ pub struct DiagnosticsRunOptions {
     pub include_external_launcher_configs: bool,
     pub run_cross_client_benchmark: bool,
     pub selected_external_target: Option<DetectedExternalTarget>,
+    pub selected_scenario: Option<DiagnosticScenario>,
     pub benchmark_world_template: Option<PathBuf>,
     pub preflight_hardware: Option<HardwareProfile>,
 }
@@ -229,6 +231,7 @@ impl Default for DiagnosticsRunOptions {
             include_external_launcher_configs: false,
             run_cross_client_benchmark: false,
             selected_external_target: None,
+            selected_scenario: None,
             benchmark_world_template: None,
             preflight_hardware: None,
         }
@@ -371,6 +374,7 @@ pub struct DiagnosticsPreflight {
     pub auto_load_route: AutoLoadRoute,
     pub default_api_plan: GraphicsApiPlan,
     pub external_targets: Vec<DetectedExternalTarget>,
+    pub available_scenarios: Vec<DiagnosticScenario>,
 }
 
 #[tracing::instrument(skip(state))]
@@ -409,10 +413,17 @@ pub async fn preflight_cluster_diagnostics(
         }
     };
 
-    let ((mods, _, _), environment_audit, external_targets, ()) = tokio::join!(
+    let scenarios_fut = async {
+        tokio::task::spawn_blocking(discover_diagnostic_scenarios)
+            .await
+            .unwrap_or_default()
+    };
+
+    let ((mods, _, _), environment_audit, external_targets, available_scenarios, ()) = tokio::join!(
         collect_cluster_mods(state, &cluster, &mods_dir),
         audit_fut,
         detect_external_targets(&cluster.mc_version, cluster.mc_loader),
+        scenarios_fut,
         recover_interrupted_diagnostics(state),
     );
 
@@ -440,7 +451,95 @@ pub async fn preflight_cluster_diagnostics(
         auto_load_route,
         default_api_plan,
         external_targets,
+        available_scenarios,
     })
+}
+
+/// Launches the instance with the benchmark agent in interactive **recording mode** so the user
+/// can enter or create any singleplayer world, run `/diag rec`, and save with `/diag save` or by
+/// exiting the world. Once Minecraft closes, any staged recording + world snapshot is imported
+/// into OneLauncher's persistent diagnostic scenarios directory.
+#[tracing::instrument(skip(state, account))]
+pub async fn launch_diagnostic_recording_session(
+    state: Arc<LauncherState>,
+    cluster_id: i64,
+    account: MinecraftAccount,
+) -> LauncherResult<Option<DiagnosticScenario>> {
+    if is_diagnostics_active_cluster(cluster_id) {
+        return Err(crate::LauncherError::StdIoError(std::io::Error::other(
+            "Performance Diagnostics is already running on this instance.",
+        )));
+    }
+    if state.games.is_active(cluster_id) {
+        return Err(crate::LauncherError::StdIoError(std::io::Error::other(
+            "This instance is already running. Close the game before recording a benchmark world.",
+        )));
+    }
+    if crate::clusters::is_resetting(cluster_id) {
+        return Err(crate::LauncherError::StdIoError(std::io::Error::other(
+            "This instance is currently being reset. Wait for the reset to finish first.",
+        )));
+    }
+
+    let _active_guard = ActiveDiagnosticsGuard::enter(cluster_id);
+    let cluster = state.clusters.get(cluster_id).await?;
+    let game_dir = cluster.game_dir()?;
+
+    if let Some(other_id) = state
+        .games
+        .dir_in_use_by(&game_dir, Some(cluster_id))
+        .or_else(|| is_diagnostics_active_game_dir(&game_dir, Some(cluster_id)))
+    {
+        return Err(crate::LauncherError::StdIoError(std::io::Error::other(
+            format!(
+                "Shared game directory is currently in use by another instance (cluster {other_id})."
+            ),
+        )));
+    }
+    register_diagnostics_game_dir(cluster_id, game_dir.clone());
+
+    let gd_prep = game_dir.clone();
+    let loader = cluster.mc_loader;
+    let mc_ver_prep = cluster.mc_version.clone();
+    let agent = tokio::task::spawn_blocking(move || {
+        prepare_recording_benchmark_agent(&gd_prep, loader, &mc_ver_prep)
+    })
+    .await
+    .map_err(|err| crate::LauncherError::StdIoError(std::io::Error::other(err.to_string())))??;
+
+    let launch_res = launch_cluster_with_extra_args(
+        &state,
+        cluster_id,
+        &account,
+        true,
+        Some(&agent.jvm_args),
+        &[],
+        None,
+        true,
+    )
+    .await;
+
+    if let Err(err) = launch_res {
+        let gd_clean = game_dir.clone();
+        let _ = tokio::task::spawn_blocking(move || cleanup_benchmark_agent(&gd_clean)).await;
+        return Err(err);
+    }
+
+    while state.games.is_active(cluster_id) {
+        tokio::time::sleep(EXIT_POLL_INTERVAL).await;
+    }
+
+    let gd_import = game_dir.clone();
+    let mc_ver_import = cluster.mc_version.clone();
+    let imported = tokio::task::spawn_blocking(move || {
+        let res = import_staged_recording(&gd_import, &mc_ver_import);
+        cleanup_benchmark_agent(&gd_import);
+        res
+    })
+    .await
+    .map_err(|err| crate::LauncherError::StdIoError(std::io::Error::other(err.to_string())))??;
+
+    Ok(imported)
 }
 
 struct ModRestoreState {
@@ -826,6 +925,18 @@ pub async fn run_cluster_diagnostics(
             ..BenchmarkRunConfig::default()
         },
     );
+    if let Some(ref scenario) = options.selected_scenario {
+        plan.sample_duration_secs = scenario.duration_secs.max(1);
+    }
+    let effective_world_template = options
+        .selected_scenario
+        .as_ref()
+        .map(|s| s.world_dir.clone())
+        .or_else(|| options.benchmark_world_template.clone());
+    let effective_recording_path = options
+        .selected_scenario
+        .as_ref()
+        .map(|s| s.recording_path.clone());
 
     let external_target = if options.run_cross_client_benchmark {
         match options.selected_external_target.clone() {
@@ -1038,7 +1149,8 @@ pub async fn run_cluster_diagnostics(
                 plan.warmup_secs,
                 plan.sample_duration_secs,
                 options.auto_upload,
-                options.benchmark_world_template.as_deref(),
+                effective_world_template.as_deref(),
+                effective_recording_path.as_deref(),
                 versions_dir.as_deref(),
                 cluster_spark_jar.as_deref(),
                 restore_state.journal_path.as_deref(),
@@ -1099,9 +1211,9 @@ pub async fn run_cluster_diagnostics(
         }
         let _ = progress_tx.send(progress.clone());
 
-        // Delete any world state from previous pass and re-inject a fresh vanilla world
+        // Delete any world state from previous pass and re-inject a fresh world copy
         let game_dir_world = game_dir.clone();
-        let template_opt = options.benchmark_world_template.clone();
+        let template_opt = effective_world_template.clone();
         let mc_ver_world = cluster.mc_version.clone();
         let versions_dir_pass = versions_dir.clone();
         // Not cancellable: a copy still running during cleanup would leave an unmarked save behind
@@ -1197,6 +1309,7 @@ pub async fn run_cluster_diagnostics(
         };
 
         let pass_spark_jar = cluster_spark_jar.clone().filter(|p| p.is_file());
+        let pass_recording_path = effective_recording_path.clone();
         let agent_prep = {
             let gd = game_dir.clone();
             let loader = cluster.mc_loader;
@@ -1204,13 +1317,14 @@ pub async fn run_cluster_diagnostics(
             let warmup = plan.warmup_secs;
             let dur = plan.sample_duration_secs;
             tokio::task::spawn_blocking(move || {
-                prepare_pass_benchmark_agent_with_spark(
+                prepare_pass_benchmark_agent_full(
                     &gd,
                     loader,
                     &pid,
                     warmup,
                     dur,
                     pass_spark_jar.as_deref(),
+                    pass_recording_path.as_deref(),
                 )
             })
             .await
@@ -1566,6 +1680,7 @@ async fn execute_external_shadow_pass(
     sample_duration_secs: u32,
     auto_upload: bool,
     benchmark_world_template: Option<&Path>,
+    recording_path: Option<&Path>,
     versions_dir: Option<&Path>,
     cluster_spark_jar: Option<&Path>,
     journal_path: Option<&Path>,
@@ -1742,6 +1857,7 @@ async fn execute_external_shadow_pass(
         sample_duration_secs,
         auto_upload,
         benchmark_world_template,
+        recording_path,
         versions_dir,
         cluster_spark_jar,
         progress,
@@ -1822,6 +1938,7 @@ async fn run_external_shadow_pass_inner(
     sample_duration_secs: u32,
     auto_upload: bool,
     benchmark_world_template: Option<&Path>,
+    recording_path: Option<&Path>,
     versions_dir: Option<&Path>,
     cluster_spark_jar: Option<&Path>,
     progress: &mut DiagnosticsProgress,
@@ -1983,14 +2100,16 @@ async fn run_external_shadow_pass_inner(
         let gd = shadow_game_dir.clone();
         let loader = target.loader;
         let pid = pass.id.clone();
+        let rec_opt = recording_path.map(Path::to_path_buf);
         tokio::task::spawn_blocking(move || {
-            prepare_pass_benchmark_agent_with_spark(
+            prepare_pass_benchmark_agent_full(
                 &gd,
                 loader,
                 &pid,
                 warmup_secs,
                 sample_duration_secs,
                 shadow_spark_jar.as_deref(),
+                rec_opt.as_deref(),
             )
         })
         .await

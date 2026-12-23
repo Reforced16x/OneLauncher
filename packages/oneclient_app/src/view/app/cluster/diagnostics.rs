@@ -9,7 +9,7 @@ use oneclient_core::{
     DetectedExternalTarget, DiagnosticsPhase, DiagnosticsPreflight, DiagnosticsProgress,
     DiagnosticsRunOptions, PassExecutionState, PassProgressEntry,
     apply_diagnostics_graphics_backend_fix, inspect_external_instance_folder,
-    preflight_cluster_diagnostics, run_cluster_diagnostics,
+    launch_diagnostic_recording_session, preflight_cluster_diagnostics, run_cluster_diagnostics,
 };
 use oneclient_diagnostics::{
     ApiComparisonScope, BenchmarkMode, BuiltInPassId, CustomPassSpec, GraphicsApiTestToggle,
@@ -137,6 +137,11 @@ impl Component for DiagnosticsModal {
         let selected_external_idx = use_state(|| 0usize);
         let manual_external_targets = use_state(Vec::<DetectedExternalTarget>::new);
         let manual_browse_error = use_state(|| None::<String>);
+        let mut selected_scenario_idx = use_state(|| 0usize);
+        let mut recording_active = use_state(|| false);
+        let mut recording_status = use_state(|| None::<String>);
+        let mut recording_error = use_state(|| None::<String>);
+        let mut pending_select_scenario_id = use_state(|| None::<String>);
         let mut progress = use_state(|| {
             get_active_run(cluster_id).map(|(rx, _)| rx.borrow().clone())
         });
@@ -168,6 +173,20 @@ impl Component for DiagnosticsModal {
                     .await,
                     Err(err) => Err(format!("{err:#}")),
                 };
+                if let Ok(ref pre) = res {
+                    if let Some(target_id) = pending_select_scenario_id.peek().clone() {
+                        if let Some(pos) = pre
+                            .available_scenarios
+                            .iter()
+                            .position(|s| s.id == target_id)
+                        {
+                            selected_scenario_idx.set(pos + 1);
+                        }
+                        pending_select_scenario_id.set(None);
+                    } else if *selected_scenario_idx.peek() > pre.available_scenarios.len() {
+                        selected_scenario_idx.set(0);
+                    }
+                }
                 preflight.set(Some(res));
             });
         });
@@ -246,10 +265,93 @@ impl Component for DiagnosticsModal {
         let is_running = current_progress
             .as_ref()
             .is_some_and(|p| !p.phase.is_terminal());
+        let is_recording = *recording_active.read();
         let is_stopping = *stopping.read();
 
+        let record_dispatch = dispatch.clone();
+        let start_recording = move |_| {
+            if is_running || *recording_active.peek() {
+                return;
+            }
+            let state = match launcher::state() {
+                Ok(state) => state,
+                Err(err) => {
+                    recording_error.set(Some(format!("Launcher state unavailable: {err:#}")));
+                    return;
+                }
+            };
+            recording_active.set(true);
+            recording_error.set(None);
+            recording_status.set(Some(
+                "Minecraft is launching in recording mode. Join or create any singleplayer world, run /diag rec [name], and save with /diag save or by exiting the world. Close Minecraft when finished to import it.".to_string(),
+            ));
+
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+            tokio::spawn(async move {
+                let auth_res: Result<_, String> = async {
+                    let default_acc = state
+                        .auth
+                        .default_account()
+                        .await
+                        .map_err(|err| format!("{err:#}"))?
+                        .ok_or_else(|| {
+                            "Sign in to a Minecraft account before recording a benchmark world."
+                                .to_string()
+                        })?;
+                    state
+                        .auth
+                        .account_for_launch(default_acc.id)
+                        .await
+                        .map_err(|err| format!("{err:#}"))
+                }
+                .await;
+
+                let outcome = match auth_res {
+                    Ok(account) => launch_diagnostic_recording_session(state, cluster_id, account)
+                        .await
+                        .map_err(|err| format!("{err:#}")),
+                    Err(err_msg) => Err(err_msg),
+                };
+                let _ = done_tx.send(outcome);
+            });
+
+            let notify_dispatch = record_dispatch.clone();
+            spawn(async move {
+                match done_rx.await {
+                    Ok(Ok(Some(scenario))) => {
+                        recording_active.set(false);
+                        recording_status.set(None);
+                        recording_error.set(None);
+                        pending_select_scenario_id.set(Some(scenario.id.clone()));
+                        *preflight_seq.write() += 1;
+                        notify_dispatch
+                            .notify("Diagnostic World Recorded")
+                            .body(format!("Imported {}", scenario.display_label()))
+                            .info()
+                            .toast_only()
+                            .send();
+                    }
+                    Ok(Ok(None)) => {
+                        recording_active.set(false);
+                        recording_status.set(Some(
+                            "Minecraft closed without saving a recording. Run /diag rec and /diag save (or exit the world) next time to save one.".to_string(),
+                        ));
+                    }
+                    Ok(Err(err_msg)) => {
+                        recording_active.set(false);
+                        recording_status.set(None);
+                        recording_error.set(Some(err_msg));
+                    }
+                    Err(_) => {
+                        recording_active.set(false);
+                        recording_status.set(None);
+                    }
+                }
+            });
+        };
+
         let start_diagnostics = move |_| {
-            if is_running {
+            if is_running || *recording_active.peek() {
                 return;
             }
             copied_again.set(false);
@@ -294,29 +396,34 @@ impl Component for DiagnosticsModal {
             let selected_include_external = *include_external_configs.read();
             let selected_run_cross_client = *run_cross_client.read();
             let external_idx = *selected_external_idx.read();
+            let scenario_idx = *selected_scenario_idx.read();
             let manual_targets_snapshot = manual_external_targets.read().clone();
-            let (cluster_name, preflight_hardware, selected_external_target) = match preflight
-                .read()
-                .as_ref()
-                .and_then(|res| res.as_ref().ok())
-            {
-                Some(pre) => {
-                    let combined = merge_external_targets(&pre.external_targets, &manual_targets_snapshot);
-                    (
-                        pre.cluster_name.clone(),
-                        Some(pre.environment_audit.hardware.clone()),
-                        if selected_run_cross_client {
-                            combined
-                                .get(external_idx)
-                                .or_else(|| combined.first())
-                                .cloned()
-                        } else {
+            let (cluster_name, preflight_hardware, selected_external_target, selected_scenario) =
+                match preflight.read().as_ref().and_then(|res| res.as_ref().ok()) {
+                    Some(pre) => {
+                        let combined =
+                            merge_external_targets(&pre.external_targets, &manual_targets_snapshot);
+                        let scenario = if scenario_idx == 0 {
                             None
-                        },
-                    )
-                }
-                None => (format!("Cluster {cluster_id}"), None, None),
-            };
+                        } else {
+                            pre.available_scenarios.get(scenario_idx - 1).cloned()
+                        };
+                        (
+                            pre.cluster_name.clone(),
+                            Some(pre.environment_audit.hardware.clone()),
+                            if selected_run_cross_client {
+                                combined
+                                    .get(external_idx)
+                                    .or_else(|| combined.first())
+                                    .cloned()
+                            } else {
+                                None
+                            },
+                            scenario,
+                        )
+                    }
+                    None => (format!("Cluster {cluster_id}"), None, None, None),
+                };
 
             let state = match launcher::state() {
                 Ok(state) => state,
@@ -407,6 +514,7 @@ impl Component for DiagnosticsModal {
                     include_external_launcher_configs: selected_include_external,
                     run_cross_client_benchmark: selected_run_cross_client,
                     selected_external_target,
+                    selected_scenario,
                     benchmark_world_template: None,
                     preflight_hardware,
                 };
@@ -426,7 +534,7 @@ impl Component for DiagnosticsModal {
         };
 
         let close_handler = move |()| {
-            if !is_running {
+            if !is_running && !is_recording {
                 if progress
                     .peek()
                     .as_ref()
@@ -461,6 +569,11 @@ impl Component for DiagnosticsModal {
                 selected_external_idx,
                 manual_external_targets,
                 manual_browse_error,
+                selected_scenario_idx,
+                is_recording,
+                recording_status.read().as_deref(),
+                recording_error.read().as_deref(),
+                start_recording,
                 start_diagnostics,
                 move |_| open.set(false),
             ),
@@ -659,9 +772,9 @@ impl Component for DiagnosticsModal {
                 Button::new()
                     .ghost()
                     .icon()
-                    .enabled(!is_running)
+                    .enabled(!is_running && !is_recording)
                     .on_press(move |_| {
-                        if !is_running {
+                        if !is_running && !is_recording {
                             if progress
                                 .peek()
                                 .as_ref()
@@ -779,6 +892,11 @@ fn render_idle_view(
     mut selected_external_idx: State<usize>,
     mut manual_external_targets: State<Vec<DetectedExternalTarget>>,
     mut manual_browse_error: State<Option<String>>,
+    mut selected_scenario_idx: State<usize>,
+    is_recording: bool,
+    recording_status: Option<&str>,
+    recording_error: Option<&str>,
+    on_record_scenario: impl FnMut(Event<PressEventData>) + 'static,
     on_start: impl FnMut(Event<PressEventData>) + 'static,
     on_cancel: impl FnMut(Event<PressEventData>) + 'static,
 ) -> (Element, Element) {
@@ -852,6 +970,28 @@ fn render_idle_view(
             let detected_snapshot = pre.external_targets.clone();
             let browse_error = manual_browse_error.read().clone();
 
+            let mut scenario_labels = Vec::with_capacity(pre.available_scenarios.len() + 1);
+            scenario_labels.push("Legacy (No World Selected — Default)".to_string());
+            for sc in &pre.available_scenarios {
+                scenario_labels.push(sc.display_label());
+            }
+            let active_scenario_idx = (*selected_scenario_idx.read())
+                .min(scenario_labels.len().saturating_sub(1));
+            let selected_scenario_label = scenario_labels
+                .get(active_scenario_idx)
+                .cloned()
+                .unwrap_or_else(|| "Legacy (No World Selected — Default)".to_string());
+            let scenario_hint = if active_scenario_idx == 0 {
+                "Legacy mode (default): injects a clean vanilla world with a static camera. Select a recorded/preset world or click + to record your own.".to_string()
+            } else if let Some(sc) = pre.available_scenarios.get(active_scenario_idx - 1) {
+                format!(
+                    "Replays '{}' ({}s · {} ticks) with HUD visible on a fresh copy of its world before each pass.",
+                    sc.name, sc.duration_secs, sc.tick_count
+                )
+            } else {
+                String::new()
+            };
+
             rect()
                 .vertical()
                 .width(Size::fill())
@@ -889,6 +1029,60 @@ fn render_idle_view(
                                         .color(ram_color),
                                 ),
                         ),
+                )
+                .child(
+                    card_box(None)
+                        .child(section_title("Diagnostic World / Scenario"))
+                        .child(
+                            rect()
+                                .horizontal()
+                                .width(Size::fill())
+                                .content(Content::Flex)
+                                .cross_align(Alignment::Center)
+                                .spacing(8.)
+                                .child(
+                                    Dropdown::new(selected_scenario_label, scenario_labels)
+                                        .outlined()
+                                        .width(Size::flex(1.0))
+                                        .height(Size::px(30.))
+                                        .on_select(move |idx| selected_scenario_idx.set(idx)),
+                                )
+                                .child(
+                                    Button::new()
+                                        .small()
+                                        .secondary()
+                                        .icon()
+                                        .enabled(!is_recording)
+                                        .on_press(on_record_scenario)
+                                        .child(Icon::new(IconType::Plus).size(14.)),
+                                ),
+                        )
+                        .child(
+                            label()
+                                .text(scenario_hint)
+                                .font_size(text_size(11.))
+                                .color(colors::fg_secondary()),
+                        )
+                        .maybe_child(recording_status.map(|status| {
+                            rect()
+                                .horizontal()
+                                .width(Size::fill())
+                                .cross_align(Alignment::Center)
+                                .spacing(8.)
+                                .maybe_child(is_recording.then(|| Spinner::new(14.)))
+                                .child(
+                                    label()
+                                        .text(status.to_string())
+                                        .font_size(text_size(11.))
+                                        .color(colors::fg_primary()),
+                                )
+                        }))
+                        .maybe_child(recording_error.map(|err| {
+                            label()
+                                .text(err.to_string())
+                                .font_size(text_size(11.))
+                                .color(colors::danger())
+                        })),
                 )
                 .child(
                     card_box(None)
@@ -1115,13 +1309,19 @@ fn render_idle_view(
         }
     };
 
-    let can_start = preflight.is_some_and(Result::is_ok) && !custom_empty_blocked;
+    let can_start = preflight.is_some_and(Result::is_ok) && !custom_empty_blocked && !is_recording;
     let footer = rect()
         .horizontal()
         .width(Size::fill())
         .main_align(Alignment::End)
         .spacing(10.)
-        .child(Button::new().secondary().on_press(on_cancel).text("Cancel"))
+        .child(
+            Button::new()
+                .secondary()
+                .enabled(!is_recording)
+                .on_press(on_cancel)
+                .text("Cancel"),
+        )
         .child(
             Button::new()
                 .primary()
