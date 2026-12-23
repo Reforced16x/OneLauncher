@@ -28,7 +28,7 @@ use oneclient_diagnostics::{
     prepare_recording_benchmark_agent, read_pass_telemetry, redact_sensitive_paths,
     refresh_environment_audit_opt_in, resolve_auto_load_route, resolve_graphics_api_plan,
     resolve_world_version_spec, run_environment_audit_opt_in, sanitize_profile_jvm_args,
-    scan_standard_launchers, scrape_instance_dir, upload_to_mclogs,
+    scan_standard_launchers, scenarios_root_dir, scrape_instance_dir, upload_to_mclogs,
 };
 use oneclient_events::Signal;
 use serde::{Deserialize, Serialize};
@@ -532,7 +532,12 @@ pub async fn launch_diagnostic_recording_session(
     let gd_import = game_dir.clone();
     let mc_ver_import = cluster.mc_version.clone();
     let imported = tokio::task::spawn_blocking(move || {
-        let res = import_staged_recording(&gd_import, &mc_ver_import);
+        let res = match scenarios_root_dir() {
+            Some(dest_root) => import_staged_recording(&gd_import, &mc_ver_import, &dest_root),
+            None => Err(std::io::Error::other(
+                "Could not determine diagnostic scenarios directory.",
+            )),
+        };
         cleanup_benchmark_agent(&gd_import);
         res
     })
