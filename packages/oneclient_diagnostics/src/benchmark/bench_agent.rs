@@ -169,6 +169,28 @@ pub fn prepare_pass_benchmark_agent_with_spark(
     sample_duration_secs: u32,
     spark_jar_path: Option<&Path>,
 ) -> std::io::Result<PreparedBenchmarkAgent> {
+    prepare_pass_benchmark_agent_full(
+        game_dir,
+        loader,
+        pass_id,
+        warmup_secs,
+        sample_duration_secs,
+        spark_jar_path,
+        None,
+    )
+}
+
+/// Full benchmark agent staging supporting optional Spark premain injection AND optional
+/// tick-synced recorded scenario playback (`recording_path`).
+pub fn prepare_pass_benchmark_agent_full(
+    game_dir: &Path,
+    loader: GameLoader,
+    pass_id: &str,
+    warmup_secs: u32,
+    sample_duration_secs: u32,
+    spark_jar_path: Option<&Path>,
+    recording_path: Option<&Path>,
+) -> std::io::Result<PreparedBenchmarkAgent> {
     let agent_dir = game_dir.join(BENCHMARK_AGENT_DIR_NAME);
     fs::create_dir_all(&agent_dir)?;
 
@@ -183,9 +205,20 @@ pub fn prepare_pass_benchmark_agent_with_spark(
 
     let config_dir = game_dir.join("config");
     fs::create_dir_all(&config_dir)?;
+
+    let staged_recording_path = config_dir.join(super::scenarios::BENCHMARK_RECORDING_FILE);
+    let mode = if let Some(src_rec) = recording_path {
+        fs::copy(src_rec, &staged_recording_path)?;
+        "replay"
+    } else {
+        let _ = fs::remove_file(&staged_recording_path);
+        "legacy"
+    };
+
     let config_path = config_dir.join(BENCHMARK_AGENT_CONFIG_FILE);
     let config_json = serde_json::json!({
         "active": true,
+        "mode": mode,
         "pass_id": pass_id,
         "warmup_secs": warmup_secs,
         "sample_duration_secs": sample_duration_secs,
@@ -219,6 +252,7 @@ pub fn prepare_pass_benchmark_agent_with_spark(
     }
 
     args.push("-Doneclient.diag.active=true".to_string());
+    args.push(format!("-Doneclient.diag.mode={mode}"));
     if !sanitized_pass.is_empty() {
         args.push(format!("-Doneclient.diag.passId={sanitized_pass}"));
     }
@@ -237,6 +271,63 @@ pub fn prepare_pass_benchmark_agent_with_spark(
     })
 }
 
+/// Stages the benchmark mod/agent in interactive **recording mode** (`mode = "record"`).
+///
+/// The player can join or create any singleplayer world, run `/diag rec` to begin capturing
+/// tick-synced poses/actions, and save with `/diag save` or by exiting the world.
+pub fn prepare_recording_benchmark_agent(
+    game_dir: &Path,
+    loader: GameLoader,
+    mc_version: &str,
+) -> std::io::Result<PreparedBenchmarkAgent> {
+    let agent_dir = game_dir.join(BENCHMARK_AGENT_DIR_NAME);
+    fs::create_dir_all(&agent_dir)?;
+
+    let jar_path = agent_dir.join(BENCHMARK_AGENT_JAR_NAME);
+    fs::write(&jar_path, BENCHMARK_AGENT_JAR_BYTES)?;
+
+    let telemetry_path = game_dir.join(BENCHMARK_TELEMETRY_FILE);
+    let _ = fs::remove_file(&telemetry_path);
+    let _ = fs::remove_file(game_dir.join(super::scenarios::BENCHMARK_RECORDING_STAGING_FILE));
+
+    let config_dir = game_dir.join("config");
+    fs::create_dir_all(&config_dir)?;
+    let _ = fs::remove_file(config_dir.join(super::scenarios::BENCHMARK_RECORDING_FILE));
+
+    let config_path = config_dir.join(BENCHMARK_AGENT_CONFIG_FILE);
+    let config_json = serde_json::json!({
+        "active": true,
+        "mode": "record",
+        "pass_id": "record",
+        "mc_version": mc_version,
+    });
+    fs::write(&config_path, serde_json::to_vec_pretty(&config_json)?)?;
+
+    let jar_display = strip_verbatim_prefix(&jar_path);
+    let mut args = Vec::new();
+    match loader {
+        GameLoader::Fabric | GameLoader::Ornithe => {
+            args.push(format!("-Dfabric.addMods=\"{jar_display}\""));
+        }
+        GameLoader::Quilt => {
+            args.push(format!("-Dloader.addMods=\"{jar_display}\""));
+        }
+        GameLoader::Forge | GameLoader::NeoForge | GameLoader::Vanilla => {
+            args.push(format!("-javaagent:\"{jar_display}\""));
+        }
+    }
+    args.push("-Doneclient.diag.active=true".to_string());
+    args.push("-Doneclient.diag.mode=record".to_string());
+
+    Ok(PreparedBenchmarkAgent {
+        jar_path,
+        spark_agent_jar_path: None,
+        config_path,
+        telemetry_path,
+        jvm_args: args.join(" "),
+    })
+}
+
 /// Reads `<game_dir>/oneclient_diag_telemetry.json` written by the in-game benchmark mod.
 #[must_use]
 pub fn read_pass_telemetry(game_dir: &Path) -> Option<RecordedPassTelemetry> {
@@ -249,7 +340,13 @@ pub fn read_pass_telemetry(game_dir: &Path) -> Option<RecordedPassTelemetry> {
 pub fn cleanup_benchmark_agent(game_dir: &Path) {
     let _ = fs::remove_dir_all(game_dir.join(BENCHMARK_AGENT_DIR_NAME));
     let _ = fs::remove_file(game_dir.join("config").join(BENCHMARK_AGENT_CONFIG_FILE));
+    let _ = fs::remove_file(
+        game_dir
+            .join("config")
+            .join(super::scenarios::BENCHMARK_RECORDING_FILE),
+    );
     let _ = fs::remove_file(game_dir.join(BENCHMARK_TELEMETRY_FILE));
+    let _ = fs::remove_file(game_dir.join(super::scenarios::BENCHMARK_RECORDING_STAGING_FILE));
 }
 
 fn strip_verbatim_prefix(path: &Path) -> String {

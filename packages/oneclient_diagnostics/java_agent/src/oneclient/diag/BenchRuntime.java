@@ -38,6 +38,8 @@ public final class BenchRuntime {
     private static volatile boolean active;
     private static volatile boolean tickHookConfirmed;
     private static volatile String passId = "unknown";
+    private static volatile String mode = "legacy";
+    private static volatile String mcVersion = "";
     private static volatile int warmupSecs = 15;
     private static volatile int durationSecs = 30;
 
@@ -79,6 +81,92 @@ public final class BenchRuntime {
     private static boolean otherWorldReported;
     private static boolean playerPicksWorld;
 
+    // Recording & replay state (tick-synced 20 TPS pose + action macro).
+    private static final int TICK_FLAG_SPRINT = 1 << 0;
+    private static final int TICK_FLAG_SNEAK = 1 << 1;
+    private static final int TICK_FLAG_SWING = 1 << 2;
+    private static final int TICK_FLAG_HUD_HIDDEN = 1 << 3;
+    private static final int MAX_RECORDING_TICKS = 6000;
+
+    private static final class TickFrame {
+        final int tick;
+        final double x;
+        final double y;
+        final double z;
+        final float yaw;
+        final float pitch;
+        final int perspective;
+        final int flags;
+        final int hotbar;
+
+        TickFrame(
+                int tick,
+                double x,
+                double y,
+                double z,
+                float yaw,
+                float pitch,
+                int perspective,
+                int flags,
+                int hotbar) {
+            this.tick = tick;
+            this.x = x;
+            this.y = y;
+            this.z = z;
+            this.yaw = yaw;
+            this.pitch = pitch;
+            this.perspective = perspective;
+            this.flags = flags;
+            this.hotbar = hotbar;
+        }
+    }
+
+    private static volatile Object lastMcRef;
+    private static boolean recordingActive;
+    private static String recordingName = "";
+    private static String recordingWorldFolder = "";
+    private static final List<TickFrame> recordedTicks = new ArrayList<>();
+    private static boolean wasInWorldDuringRecord;
+    private static float lastRecordedAttackAnim;
+    private static final List<TickFrame> replayTicks = new ArrayList<>();
+    private static int replayTickIndex;
+    private static long replayLastTickNs;
+    private static TickFrame replayPrevFrame;
+    private static TickFrame replayCurrFrame;
+
+    // Cached reflection handles for player/options pose & actions.
+    private static volatile Class<?> cachedPlayerClass;
+    private static Method cachedGetXMethod;
+    private static Method cachedGetYMethod;
+    private static Method cachedGetZMethod;
+    private static Method cachedGetYRotMethod;
+    private static Method cachedGetXRotMethod;
+    private static Method cachedSetPosMethod;
+    private static Method cachedSetDeltaMovementMethod;
+    private static Method cachedSetYRotMethod;
+    private static Method cachedSetXRotMethod;
+    private static Method cachedSetYHeadRotMethod;
+    private static Field cachedYRotOField;
+    private static Field cachedXRotOField;
+    private static Field cachedXOField;
+    private static Field cachedYOField;
+    private static Field cachedZOField;
+    private static Method cachedIsSprintingMethod;
+    private static Method cachedSetSprintingMethod;
+    private static Method cachedIsShiftKeyDownMethod;
+    private static Method cachedSetShiftKeyDownMethod;
+    private static Field cachedSwingingField;
+    private static Field cachedSwingTimeField;
+    private static Field cachedAttackAnimField;
+    private static Method cachedSwingMethod;
+    private static Object cachedMainHandEnum;
+    private static Method cachedGetInventoryMethod;
+    private static Field cachedInventoryField;
+    private static Field cachedHideGuiField;
+    private static Method cachedGetCameraTypeMethod;
+    private static Method cachedSetCameraTypeMethod;
+    private static Object[] cachedCameraTypeValues;
+
     // Cached reflection handles resolved once for the runtime Minecraft class so CAPTURING ticks
     // incur near-zero overhead and zero per-tick reflection scans.
     private static volatile Class<?> cachedMcClass;
@@ -112,14 +200,33 @@ public final class BenchRuntime {
         if (!active) {
             return;
         }
+        if (isRecordMode()) {
+            System.out.println(
+                    "[OneClient-Diag] Recording mode active (mc="
+                            + mcVersion
+                            + "). Join a singleplayer world and run /diag rec.");
+            return;
+        }
+
+        if (isReplayMode()) {
+            loadReplayRecording();
+            if (!replayTicks.isEmpty()) {
+                int recSecs = Math.max(1, (replayTicks.size() + 19) / 20);
+                durationSecs = recSecs;
+            }
+        }
+
         System.out.println(
-                "[OneClient-Diag] Benchmark harness active pass="
+                "[OneClient-Diag] Benchmark harness active mode="
+                        + mode
+                        + " pass="
                         + passId
                         + " warmup="
                         + warmupSecs
                         + "s duration="
                         + durationSecs
-                        + "s");
+                        + "s replayTicks="
+                        + replayTicks.size());
 
         ClassLoader cl = BenchRuntime.class.getClassLoader();
         boolean hasOfficialMc =
@@ -141,8 +248,17 @@ public final class BenchRuntime {
         return active;
     }
 
+    private static boolean isRecordMode() {
+        return "record".equalsIgnoreCase(mode);
+    }
+
+    private static boolean isReplayMode() {
+        return "replay".equalsIgnoreCase(mode);
+    }
+
     private static void loadConfig() {
         String propActive = System.getProperty("oneclient.diag.active", "");
+        String propMode = System.getProperty("oneclient.diag.mode", "");
         String propPass = System.getProperty("oneclient.diag.passId", "");
         String propWarmup = System.getProperty("oneclient.diag.warmupSecs", "");
         String propDuration = System.getProperty("oneclient.diag.durationSecs", "");
@@ -150,6 +266,9 @@ public final class BenchRuntime {
 
         if ("true".equalsIgnoreCase(propActive.trim())) {
             active = true;
+        }
+        if (!propMode.trim().isEmpty()) {
+            mode = propMode.trim().toLowerCase(Locale.ROOT);
         }
         if (!propPass.trim().isEmpty()) {
             passId = propPass.trim();
@@ -166,6 +285,16 @@ public final class BenchRuntime {
                 String json = new String(Files.readAllBytes(cfg), StandardCharsets.UTF_8);
                 if (!active && json.contains("\"active\": true")) {
                     active = true;
+                }
+                if (propMode.trim().isEmpty()) {
+                    String modeFromJson = matchJsonString(json, "mode");
+                    if (modeFromJson != null && !modeFromJson.trim().isEmpty()) {
+                        mode = modeFromJson.trim().toLowerCase(Locale.ROOT);
+                    }
+                }
+                String verFromJson = matchJsonString(json, "mc_version");
+                if (verFromJson != null && !verFromJson.trim().isEmpty()) {
+                    mcVersion = verFromJson.trim();
                 }
                 if ("unknown".equals(passId)) {
                     String fromJson = matchJsonString(json, "pass_id");
@@ -211,6 +340,15 @@ public final class BenchRuntime {
             return;
         }
         long nowNs = System.nanoTime();
+        if (isReplayMode() && replayPrevFrame != null && replayCurrFrame != null && lastMcRef != null) {
+            double alpha = (nowNs - replayLastTickNs) / 50_000_000.0;
+            if (alpha < 0.0) {
+                alpha = 0.0;
+            } else if (alpha > 1.0) {
+                alpha = 1.0;
+            }
+            interpolateReplayPose(lastMcRef, replayPrevFrame, replayCurrFrame, alpha);
+        }
         if (lastFrameWallNs > 0L) {
             long deltaNs = nowNs - lastFrameWallNs;
             if (deltaNs > 0L && deltaNs < 10_000_000_000L) {
@@ -227,12 +365,18 @@ public final class BenchRuntime {
         if (!isActive() || mc == null) {
             return;
         }
+        lastMcRef = mc;
         if (!tickHookConfirmed) {
             tickHookConfirmed = true;
             System.out.println(
                     "[OneClient-Diag] Client tick hook active (" + mc.getClass().getName() + ")");
         }
         ensureMcReflectionInitialized(mc);
+
+        if (isRecordMode()) {
+            handleRecordModeTick(mc);
+            return;
+        }
 
         if (!isWorldAndPlayerReady(mc)) {
             if (stage == Stage.WARMUP
@@ -264,7 +408,12 @@ public final class BenchRuntime {
                     return;
                 }
                 ensureWindowFullscreen(mc);
-                lockScene(mc);
+                if (isReplayMode() && !replayTicks.isEmpty()) {
+                    lockSceneForReplay(mc);
+                    applyReplayTick(mc, replayTicks.get(0), false);
+                } else {
+                    lockScene(mc);
+                }
                 stage = Stage.WARMUP;
                 stageStartNs = now;
                 System.out.println(
@@ -276,6 +425,9 @@ public final class BenchRuntime {
                 break;
 
             case WARMUP:
+                if (isReplayMode() && !replayTicks.isEmpty()) {
+                    applyReplayTick(mc, replayTicks.get(0), false);
+                }
                 if (now - stageStartNs >= warmupSecs * 1_000_000_000L) {
                     sparkStarted = tryDispatchSparkCommand(mc, "spark profiler start --thread *");
                     if (sparkStarted) {
@@ -288,6 +440,9 @@ public final class BenchRuntime {
                 break;
 
             case STARTING_SPARK:
+                if (isReplayMode() && !replayTicks.isEmpty()) {
+                    applyReplayTick(mc, replayTicks.get(0), false);
+                }
                 if (now - stageStartNs >= 250_000_000L) {
                     beginCaptureStage(now);
                 }
@@ -295,7 +450,21 @@ public final class BenchRuntime {
 
             case CAPTURING:
                 sampleTickMetrics(mc);
-                if (now - stageStartNs >= durationSecs * 1_000_000_000L) {
+                boolean replayFinished = false;
+                if (isReplayMode() && !replayTicks.isEmpty()) {
+                    if (replayTickIndex < replayTicks.size()) {
+                        TickFrame curr = replayTicks.get(replayTickIndex);
+                        replayPrevFrame = replayCurrFrame != null ? replayCurrFrame : curr;
+                        replayCurrFrame = curr;
+                        replayLastTickNs = now;
+                        applyReplayTick(mc, curr, true);
+                        replayTickIndex++;
+                    }
+                    if (replayTickIndex >= replayTicks.size()) {
+                        replayFinished = true;
+                    }
+                }
+                if (replayFinished || now - stageStartNs >= durationSecs * 1_000_000_000L) {
                     double elapsedSecs = (now - stageStartNs) / 1_000_000_000.0;
                     writeTelemetryFile(mc, elapsedSecs);
                     if (sparkStarted) {
@@ -490,11 +659,17 @@ public final class BenchRuntime {
         peakHeapBytes = 0;
         lastTotalGcMs = readTotalGcMillis();
         maxGcTickDeltaMs = 0;
+        replayTickIndex = 0;
+        replayLastTickNs = nowNs;
+        replayPrevFrame = null;
+        replayCurrFrame = null;
         System.out.println(
                 "[OneClient-Diag] Started "
                         + durationSecs
                         + "s capture for pass="
                         + passId
+                        + " mode="
+                        + mode
                         + " (spark="
                         + sparkStarted
                         + ")");
@@ -934,11 +1109,20 @@ public final class BenchRuntime {
         dispatchServerCommand(mc, "tp @a 0.5 200 0.5 0 15");
     }
 
-    /** The player can open one of their own saves by hand, which must never be changed or measured. */
-    private static boolean isBenchmarkWorld(Object mc) {
+    /**
+     * Locks weather and daylight cycle for a recorded scenario without overriding the player's
+     * recorded gamemode, HUD visibility, or coordinates.
+     */
+    private static void lockSceneForReplay(Object mc) {
+        dispatchServerCommand(mc, "gamerule doDaylightCycle false");
+        dispatchServerCommand(mc, "gamerule advance_time false");
+        dispatchServerCommand(mc, "weather clear 6000");
+    }
+
+    private static String resolveActiveWorldFolder(Object mc) {
         Object server = resolveSingleplayerServer(mc);
         if (server == null) {
-            return false;
+            return null;
         }
         Field storageField =
                 findAccessibleField(server.getClass(), "storageSource", "field_23784");
@@ -955,13 +1139,26 @@ public final class BenchRuntime {
                     levelId = folderField.get(server);
                 }
             }
+            return levelId instanceof String ? (String) levelId : null;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    /** The player can open one of their own saves by hand, which must never be changed or measured. */
+    private static boolean isBenchmarkWorld(Object mc) {
+        String levelId = resolveActiveWorldFolder(mc);
+        if (!BENCHMARK_WORLD_FOLDER.equals(levelId)) {
+            return false;
+        }
+        try {
             Path marker =
                     resolveGameDirectory(mc)
                             .toPath()
                             .resolve("saves")
                             .resolve(BENCHMARK_WORLD_FOLDER)
                             .resolve(BENCHMARK_WORLD_MARKER);
-            return BENCHMARK_WORLD_FOLDER.equals(levelId) && Files.isRegularFile(marker);
+            return Files.isRegularFile(marker);
         } catch (Throwable ignored) {
             return false;
         }
@@ -1965,5 +2162,794 @@ public final class BenchRuntime {
             }
         }
         return sb.toString();
+    }
+
+    // -------------------------------------------------------------------------
+    // Recorded benchmark command handler, recorder, and replay engine
+    // -------------------------------------------------------------------------
+
+    /**
+     * Intercepts client-side {@code /diag ...} commands during recording mode.
+     *
+     * @return {@code true} when the command was handled locally and should not be sent to the
+     *     server.
+     */
+    public static boolean handleClientCommand(Object listener, String rawCommand) {
+        if (!isActive() || !isRecordMode() || rawCommand == null) {
+            return false;
+        }
+        String trimmed = rawCommand.trim();
+        if (trimmed.startsWith("/")) {
+            trimmed = trimmed.substring(1).trim();
+        }
+        String lower = trimmed.toLowerCase(Locale.ROOT);
+        if (!lower.equals("diag") && !lower.startsWith("diag ")) {
+            return false;
+        }
+
+        Object mc = lastMcRef;
+        if (mc == null) {
+            ClassLoader cl =
+                    listener != null
+                            ? listener.getClass().getClassLoader()
+                            : BenchRuntime.class.getClassLoader();
+            mc = resolveMinecraftSingleton(cl);
+        }
+        if (mc == null) {
+            return true;
+        }
+        ensureMcReflectionInitialized(mc);
+
+        if (resolveSingleplayerServer(mc) == null) {
+            sendLocalChatMessage(
+                    mc, "[OneClient-Diag] Recording only works in singleplayer worlds.");
+            return true;
+        }
+
+        String rest = trimmed.length() > 4 ? trimmed.substring(4).trim() : "";
+        String sub = "";
+        String arg = "";
+        int sp = rest.indexOf(' ');
+        if (sp >= 0) {
+            sub = rest.substring(0, sp).trim().toLowerCase(Locale.ROOT);
+            arg = rest.substring(sp + 1).trim();
+        } else {
+            sub = rest.toLowerCase(Locale.ROOT);
+        }
+
+        if ("rec".equals(sub) || "record".equals(sub) || "start".equals(sub)) {
+            String folder = resolveActiveWorldFolder(mc);
+            if (folder == null || folder.trim().isEmpty()) {
+                sendLocalChatMessage(
+                        mc, "[OneClient-Diag] Could not determine the active world folder.");
+                return true;
+            }
+            recordedTicks.clear();
+            lastRecordedAttackAnim = 0.0f;
+            recordingWorldFolder = folder.trim();
+            recordingName = !arg.isEmpty() ? arg : recordingWorldFolder;
+            recordingActive = true;
+            sendLocalChatMessage(
+                    mc,
+                    "[OneClient-Diag] Recording started for '"
+                            + recordingName
+                            + "'. Move around, switch F5/slots, swing, etc. Run /diag save or exit the world to save.");
+            System.out.println(
+                    "[OneClient-Diag] Started recording scenario='"
+                            + recordingName
+                            + "' world='"
+                            + recordingWorldFolder
+                            + "'");
+            return true;
+        }
+
+        if ("save".equals(sub) || "stop".equals(sub)) {
+            if (recordedTicks.isEmpty()) {
+                recordingActive = false;
+                sendLocalChatMessage(
+                        mc,
+                        "[OneClient-Diag] Nothing recorded yet. Run /diag rec [name] first.");
+                return true;
+            }
+            if (!arg.isEmpty()) {
+                recordingName = arg;
+            }
+            recordingActive = false;
+            boolean ok = saveRecordedScenarioToStaging(mc);
+            if (ok) {
+                int secs = Math.max(1, (recordedTicks.size() + 19) / 20);
+                sendLocalChatMessage(
+                        mc,
+                        "[OneClient-Diag] Saved '"
+                                + recordingName
+                                + "' ("
+                                + recordedTicks.size()
+                                + " ticks, ~"
+                                + secs
+                                + "s). Close Minecraft to import it into OneLauncher.");
+            } else {
+                sendLocalChatMessage(
+                        mc, "[OneClient-Diag] Failed to write recording staging file; check logs.");
+            }
+            return true;
+        }
+
+        if ("cancel".equals(sub)) {
+            recordingActive = false;
+            recordedTicks.clear();
+            sendLocalChatMessage(mc, "[OneClient-Diag] Recording cancelled.");
+            return true;
+        }
+
+        if ("status".equals(sub)) {
+            if (recordingActive) {
+                int secs = (recordedTicks.size() + 19) / 20;
+                sendLocalChatMessage(
+                        mc,
+                        "[OneClient-Diag] Recording '"
+                                + recordingName
+                                + "' ("
+                                + recordedTicks.size()
+                                + " ticks, ~"
+                                + secs
+                                + "s). Run /diag save or exit world to save.");
+            } else if (!recordedTicks.isEmpty()) {
+                sendLocalChatMessage(
+                        mc,
+                        "[OneClient-Diag] Last recording '"
+                                + recordingName
+                                + "' has "
+                                + recordedTicks.size()
+                                + " ticks saved.");
+            } else {
+                sendLocalChatMessage(
+                        mc,
+                        "[OneClient-Diag] Idle. Commands: /diag rec [name] | /diag save [name] | /diag cancel | /diag status");
+            }
+            return true;
+        }
+
+        sendLocalChatMessage(
+                mc,
+                "[OneClient-Diag] Usage: /diag rec [name] | /diag save [name] | /diag cancel | /diag status");
+        return true;
+    }
+
+    private static void handleRecordModeTick(Object mc) {
+        boolean inWorld = isWorldAndPlayerReady(mc);
+        if (inWorld) {
+            wasInWorldDuringRecord = true;
+            if (recordingActive) {
+                if (resolveSingleplayerServer(mc) == null) {
+                    recordingActive = false;
+                    return;
+                }
+                TickFrame frame = captureCurrentTickFrame(mc, recordedTicks.size());
+                if (frame != null) {
+                    recordedTicks.add(frame);
+                }
+                if (recordedTicks.size() >= MAX_RECORDING_TICKS) {
+                    recordingActive = false;
+                    if (saveRecordedScenarioToStaging(mc)) {
+                        sendLocalChatMessage(
+                                mc,
+                                "[OneClient-Diag] Reached 5-minute limit and auto-saved '"
+                                        + recordingName
+                                        + "'. Close Minecraft to import it.");
+                    }
+                }
+            }
+        } else {
+            if (wasInWorldDuringRecord && recordingActive && !recordedTicks.isEmpty()) {
+                recordingActive = false;
+                boolean ok = saveRecordedScenarioToStaging(mc);
+                System.out.println(
+                        "[OneClient-Diag] Auto-saved recording on world exit: ok="
+                                + ok
+                                + " name='"
+                                + recordingName
+                                + "' ticks="
+                                + recordedTicks.size());
+            }
+            wasInWorldDuringRecord = false;
+        }
+    }
+
+    private static void ensurePlayerReflectionInitialized(Object player, Object options) {
+        if (player != null) {
+            Class<?> cls = player.getClass();
+            if (cachedPlayerClass != cls) {
+                synchronized (BenchRuntime.class) {
+                    if (cachedPlayerClass != cls) {
+                        cachedGetXMethod = findZeroArgMethod(cls, "getX", "method_23317");
+                        cachedGetYMethod = findZeroArgMethod(cls, "getY", "method_23318");
+                        cachedGetZMethod = findZeroArgMethod(cls, "getZ", "method_23321");
+                        cachedGetYRotMethod = findZeroArgMethod(cls, "getYRot", "method_36454");
+                        cachedGetXRotMethod = findZeroArgMethod(cls, "getXRot", "method_36455");
+                        cachedSetPosMethod =
+                                findThreeDoubleArgMethod(cls, "setPos", "method_5814");
+                        cachedSetDeltaMovementMethod =
+                                findThreeDoubleArgMethod(
+                                        cls, "setDeltaMovement", "method_18800");
+                        cachedSetYRotMethod = findFloatArgMethod(cls, "setYRot", "method_36456");
+                        cachedSetXRotMethod = findFloatArgMethod(cls, "setXRot", "method_36457");
+                        cachedSetYHeadRotMethod =
+                                findFloatArgMethod(cls, "setYHeadRot", "method_5847");
+                        cachedYRotOField = findAccessibleField(cls, "yRotO", "field_5982");
+                        cachedXRotOField = findAccessibleField(cls, "xRotO", "field_6004");
+                        cachedXOField = findAccessibleField(cls, "xo", "field_6014");
+                        cachedYOField = findAccessibleField(cls, "yo", "field_6036");
+                        cachedZOField = findAccessibleField(cls, "zo", "field_5969");
+                        cachedIsSprintingMethod =
+                                findZeroArgMethod(cls, "isSprinting", "method_5624");
+                        cachedSetSprintingMethod =
+                                findBooleanArgMethod(cls, "setSprinting", "method_5728");
+                        cachedIsShiftKeyDownMethod =
+                                findZeroArgMethod(cls, "isShiftKeyDown", "method_5715");
+                        cachedSetShiftKeyDownMethod =
+                                findBooleanArgMethod(cls, "setShiftKeyDown", "method_5660");
+                        cachedSwingingField = findAccessibleField(cls, "swinging", "field_6252");
+                        cachedSwingTimeField = findAccessibleField(cls, "swingTime", "field_6279");
+                        cachedAttackAnimField =
+                                findAccessibleField(cls, "attackAnim", "field_6251");
+                        cachedSwingMethod = findOneArgMethod(cls, "swing", "method_6104");
+                        if (cachedSwingMethod != null) {
+                            Class<?> handType = cachedSwingMethod.getParameterTypes()[0];
+                            if (handType.isEnum()) {
+                                Object[] constants = handType.getEnumConstants();
+                                if (constants != null && constants.length > 0) {
+                                    cachedMainHandEnum = constants[0];
+                                }
+                            }
+                        }
+                        cachedGetInventoryMethod =
+                                findZeroArgMethod(cls, "getInventory", "method_31548");
+                        cachedInventoryField =
+                                findAccessibleField(cls, "inventory", "field_7514");
+                        cachedPlayerClass = cls;
+                    }
+                }
+            }
+        }
+
+        if (options != null && cachedGetCameraTypeMethod == null) {
+            Class<?> optCls = options.getClass();
+            cachedHideGuiField = findAccessibleField(optCls, "hideGui", "field_1842");
+            cachedGetCameraTypeMethod = findZeroArgMethod(optCls, "getCameraType", "method_31044");
+            cachedSetCameraTypeMethod = findOneArgMethod(optCls, "setCameraType", "method_31043");
+            if (cachedSetCameraTypeMethod != null) {
+                Class<?> camType = cachedSetCameraTypeMethod.getParameterTypes()[0];
+                if (camType.isEnum()) {
+                    cachedCameraTypeValues = camType.getEnumConstants();
+                }
+            }
+        }
+    }
+
+    private static TickFrame captureCurrentTickFrame(Object mc, int tickIdx) {
+        try {
+            Object player = cachedPlayerField != null ? cachedPlayerField.get(mc) : null;
+            Object options = cachedOptionsField != null ? cachedOptionsField.get(mc) : null;
+            if (player == null) {
+                return null;
+            }
+            ensurePlayerReflectionInitialized(player, options);
+
+            double x = invokeDoubleZeroArg(player, cachedGetXMethod, 0.0);
+            double y = invokeDoubleZeroArg(player, cachedGetYMethod, 0.0);
+            double z = invokeDoubleZeroArg(player, cachedGetZMethod, 0.0);
+            float yaw = invokeFloatZeroArg(player, cachedGetYRotMethod, 0.0f);
+            float pitch = invokeFloatZeroArg(player, cachedGetXRotMethod, 0.0f);
+
+            int perspective = 0;
+            if (options != null && cachedGetCameraTypeMethod != null) {
+                Object cam = cachedGetCameraTypeMethod.invoke(options);
+                if (cam instanceof Enum<?>) {
+                    perspective = ((Enum<?>) cam).ordinal();
+                }
+            }
+
+            int flags = 0;
+            if (invokeBooleanZeroArg(player, cachedIsSprintingMethod)) {
+                flags |= TICK_FLAG_SPRINT;
+            }
+            if (invokeBooleanZeroArg(player, cachedIsShiftKeyDownMethod)) {
+                flags |= TICK_FLAG_SNEAK;
+            }
+
+            boolean swingTriggered = false;
+            if (cachedSwingingField != null && cachedSwingTimeField != null) {
+                boolean swinging = cachedSwingingField.getBoolean(player);
+                int swingTime = cachedSwingTimeField.getInt(player);
+                if (swinging && swingTime <= 1) {
+                    swingTriggered = true;
+                }
+            } else if (cachedAttackAnimField != null) {
+                float anim = cachedAttackAnimField.getFloat(player);
+                if (anim > 0.0f && (lastRecordedAttackAnim <= 0.0f || anim < lastRecordedAttackAnim)) {
+                    swingTriggered = true;
+                }
+                lastRecordedAttackAnim = anim;
+            }
+            if (swingTriggered) {
+                flags |= TICK_FLAG_SWING;
+            }
+
+            if (options != null && cachedHideGuiField != null && cachedHideGuiField.getBoolean(options)) {
+                flags |= TICK_FLAG_HUD_HIDDEN;
+            }
+
+            int hotbar = readSelectedHotbarSlot(player);
+            return new TickFrame(tickIdx, x, y, z, yaw, pitch, perspective, flags, hotbar);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static void applyReplayTick(Object mc, TickFrame frame, boolean applyActions) {
+        if (mc == null || frame == null) {
+            return;
+        }
+        try {
+            Object player = cachedPlayerField != null ? cachedPlayerField.get(mc) : null;
+            Object options = cachedOptionsField != null ? cachedOptionsField.get(mc) : null;
+            if (player == null) {
+                return;
+            }
+            ensurePlayerReflectionInitialized(player, options);
+
+            if (cachedSetPosMethod != null) {
+                cachedSetPosMethod.invoke(player, frame.x, frame.y, frame.z);
+            }
+            if (cachedSetDeltaMovementMethod != null) {
+                cachedSetDeltaMovementMethod.invoke(player, 0.0, 0.0, 0.0);
+            }
+            if (cachedSetYRotMethod != null) {
+                cachedSetYRotMethod.invoke(player, frame.yaw);
+            }
+            if (cachedSetXRotMethod != null) {
+                cachedSetXRotMethod.invoke(player, frame.pitch);
+            }
+            if (cachedSetYHeadRotMethod != null) {
+                cachedSetYHeadRotMethod.invoke(player, frame.yaw);
+            }
+            if (cachedXOField != null) {
+                cachedXOField.setDouble(player, frame.x);
+            }
+            if (cachedYOField != null) {
+                cachedYOField.setDouble(player, frame.y);
+            }
+            if (cachedZOField != null) {
+                cachedZOField.setDouble(player, frame.z);
+            }
+            if (cachedYRotOField != null) {
+                cachedYRotOField.setFloat(player, frame.yaw);
+            }
+            if (cachedXRotOField != null) {
+                cachedXRotOField.setFloat(player, frame.pitch);
+            }
+
+            if (options != null) {
+                if (cachedSetCameraTypeMethod != null
+                        && cachedCameraTypeValues != null
+                        && frame.perspective >= 0
+                        && frame.perspective < cachedCameraTypeValues.length) {
+                    cachedSetCameraTypeMethod.invoke(
+                            options, cachedCameraTypeValues[frame.perspective]);
+                }
+                if (cachedHideGuiField != null) {
+                    cachedHideGuiField.setBoolean(
+                            options, (frame.flags & TICK_FLAG_HUD_HIDDEN) != 0);
+                }
+            }
+
+            writeSelectedHotbarSlot(player, frame.hotbar);
+
+            if (applyActions) {
+                if (cachedSetSprintingMethod != null) {
+                    cachedSetSprintingMethod.invoke(
+                            player, Boolean.valueOf((frame.flags & TICK_FLAG_SPRINT) != 0));
+                }
+                if (cachedSetShiftKeyDownMethod != null) {
+                    cachedSetShiftKeyDownMethod.invoke(
+                            player, Boolean.valueOf((frame.flags & TICK_FLAG_SNEAK) != 0));
+                }
+                if ((frame.flags & TICK_FLAG_SWING) != 0
+                        && cachedSwingMethod != null
+                        && cachedMainHandEnum != null) {
+                    cachedSwingMethod.invoke(player, cachedMainHandEnum);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void interpolateReplayPose(
+            Object mc, TickFrame prev, TickFrame curr, double alpha) {
+        try {
+            Object player = cachedPlayerField != null ? cachedPlayerField.get(mc) : null;
+            if (player == null || cachedSetPosMethod == null) {
+                return;
+            }
+            double x = prev.x + (curr.x - prev.x) * alpha;
+            double y = prev.y + (curr.y - prev.y) * alpha;
+            double z = prev.z + (curr.z - prev.z) * alpha;
+            float yaw = prev.yaw + wrapDegrees(curr.yaw - prev.yaw) * (float) alpha;
+            float pitch = prev.pitch + (curr.pitch - prev.pitch) * (float) alpha;
+            cachedSetPosMethod.invoke(player, x, y, z);
+            if (cachedSetYRotMethod != null) {
+                cachedSetYRotMethod.invoke(player, yaw);
+            }
+            if (cachedSetXRotMethod != null) {
+                cachedSetXRotMethod.invoke(player, pitch);
+            }
+            if (cachedSetYHeadRotMethod != null) {
+                cachedSetYHeadRotMethod.invoke(player, yaw);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static float wrapDegrees(float deg) {
+        float d = deg % 360.0f;
+        if (d >= 180.0f) {
+            d -= 360.0f;
+        }
+        if (d < -180.0f) {
+            d += 360.0f;
+        }
+        return d;
+    }
+
+    private static int readSelectedHotbarSlot(Object player) {
+        try {
+            Object inv =
+                    cachedGetInventoryMethod != null
+                            ? cachedGetInventoryMethod.invoke(player)
+                            : (cachedInventoryField != null
+                                    ? cachedInventoryField.get(player)
+                                    : null);
+            if (inv == null) {
+                return 0;
+            }
+            Object getterRes = invokeZeroArgAny(inv, "getSelectedSlot", "method_67532");
+            if (getterRes instanceof Number) {
+                return Math.max(0, Math.min(8, ((Number) getterRes).intValue()));
+            }
+            Field selField = findAccessibleField(inv.getClass(), "selected", "field_7545");
+            if (selField != null) {
+                return Math.max(0, Math.min(8, selField.getInt(inv)));
+            }
+        } catch (Throwable ignored) {
+        }
+        return 0;
+    }
+
+    private static void writeSelectedHotbarSlot(Object player, int slot) {
+        int clamped = Math.max(0, Math.min(8, slot));
+        try {
+            Object inv =
+                    cachedGetInventoryMethod != null
+                            ? cachedGetInventoryMethod.invoke(player)
+                            : (cachedInventoryField != null
+                                    ? cachedInventoryField.get(player)
+                                    : null);
+            if (inv == null) {
+                return;
+            }
+            Method setter = findIntArgMethod(inv.getClass(), "setSelectedSlot", "method_67531");
+            if (setter != null) {
+                setter.invoke(inv, Integer.valueOf(clamped));
+                return;
+            }
+            Field selField = findAccessibleField(inv.getClass(), "selected", "field_7545");
+            if (selField != null) {
+                selField.setInt(inv, clamped);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static boolean saveRecordedScenarioToStaging(Object mc) {
+        try {
+            File baseDir = resolveGameDirectory(mc);
+            Path outPath = baseDir.toPath().resolve("oneclient_diag_recording_staging.json");
+            StringBuilder sb = new StringBuilder(recordedTicks.size() * 96 + 256);
+            sb.append("{\n");
+            sb.append("  \"version\": 1,\n");
+            sb.append("  \"name\": \"").append(escapeJson(recordingName)).append("\",\n");
+            sb.append("  \"world_folder\": \"")
+                    .append(escapeJson(recordingWorldFolder))
+                    .append("\",\n");
+            sb.append("  \"mc_version\": \"").append(escapeJson(mcVersion)).append("\",\n");
+            sb.append("  \"ticks\": [\n");
+            for (int i = 0; i < recordedTicks.size(); i++) {
+                TickFrame f = recordedTicks.get(i);
+                sb.append("    {\"t\":")
+                        .append(f.tick)
+                        .append(",\"x\":")
+                        .append(String.format(Locale.ROOT, "%.4f", f.x))
+                        .append(",\"y\":")
+                        .append(String.format(Locale.ROOT, "%.4f", f.y))
+                        .append(",\"z\":")
+                        .append(String.format(Locale.ROOT, "%.4f", f.z))
+                        .append(",\"yaw\":")
+                        .append(String.format(Locale.ROOT, "%.3f", f.yaw))
+                        .append(",\"pitch\":")
+                        .append(String.format(Locale.ROOT, "%.3f", f.pitch))
+                        .append(",\"p\":")
+                        .append(f.perspective)
+                        .append(",\"f\":")
+                        .append(f.flags)
+                        .append(",\"h\":")
+                        .append(f.hotbar)
+                        .append("}");
+                if (i + 1 < recordedTicks.size()) {
+                    sb.append(",");
+                }
+                sb.append("\n");
+            }
+            sb.append("  ]\n");
+            sb.append("}\n");
+            Files.write(outPath, sb.toString().getBytes(StandardCharsets.UTF_8));
+            System.out.println(
+                    "[OneClient-Diag] Wrote recording staging file to "
+                            + outPath
+                            + " ("
+                            + recordedTicks.size()
+                            + " ticks)");
+            return true;
+        } catch (Throwable err) {
+            System.err.println("[OneClient-Diag] Failed to save recording staging file: " + err);
+            return false;
+        }
+    }
+
+    private static void loadReplayRecording() {
+        replayTicks.clear();
+        try {
+            Path recPath = Paths.get("config", "oneclient_diag_recording.json");
+            if (!Files.isRegularFile(recPath)) {
+                System.err.println(
+                        "[OneClient-Diag] Replay mode requested but config/oneclient_diag_recording.json not found.");
+                return;
+            }
+            String json = new String(Files.readAllBytes(recPath), StandardCharsets.UTF_8);
+            int ticksIdx = json.indexOf("\"ticks\"");
+            if (ticksIdx < 0) {
+                return;
+            }
+            int arrStart = json.indexOf('[', ticksIdx);
+            int arrEnd = json.lastIndexOf(']');
+            if (arrStart < 0 || arrEnd <= arrStart) {
+                return;
+            }
+            String arrBody = json.substring(arrStart + 1, arrEnd);
+            Pattern objPat = Pattern.compile("\\{([^}]+)\\}");
+            Matcher m = objPat.matcher(arrBody);
+            while (m.find()) {
+                String obj = m.group(1);
+                int t = matchJsonIntDefault(obj, "t", replayTicks.size());
+                double x = matchJsonDoubleDefault(obj, "x", 0.0);
+                double y = matchJsonDoubleDefault(obj, "y", 0.0);
+                double z = matchJsonDoubleDefault(obj, "z", 0.0);
+                float yaw = (float) matchJsonDoubleDefault(obj, "yaw", 0.0);
+                float pitch = (float) matchJsonDoubleDefault(obj, "pitch", 0.0);
+                int p = matchJsonIntDefault(obj, "p", 0);
+                int f = matchJsonIntDefault(obj, "f", 0);
+                int h = matchJsonIntDefault(obj, "h", 0);
+                replayTicks.add(new TickFrame(t, x, y, z, yaw, pitch, p, f, h));
+            }
+            System.out.println(
+                    "[OneClient-Diag] Loaded " + replayTicks.size() + " replay ticks from " + recPath);
+        } catch (Throwable err) {
+            System.err.println("[OneClient-Diag] Failed to load replay recording: " + err);
+        }
+    }
+
+    private static int matchJsonIntDefault(String obj, String key, int defVal) {
+        Pattern p = Pattern.compile("\"" + Pattern.quote(key) + "\"\\s*:\\s*(-?\\d+)");
+        Matcher m = p.matcher(obj);
+        if (!m.find()) {
+            return defVal;
+        }
+        try {
+            return Integer.parseInt(m.group(1));
+        } catch (NumberFormatException ignored) {
+            return defVal;
+        }
+    }
+
+    private static double matchJsonDoubleDefault(String obj, String key, double defVal) {
+        Pattern p =
+                Pattern.compile(
+                        "\"" + Pattern.quote(key) + "\"\\s*:\\s*(-?\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?)");
+        Matcher m = p.matcher(obj);
+        if (!m.find()) {
+            return defVal;
+        }
+        try {
+            return Double.parseDouble(m.group(1));
+        } catch (NumberFormatException ignored) {
+            return defVal;
+        }
+    }
+
+    private static void sendLocalChatMessage(Object mc, String text) {
+        System.out.println(text);
+        if (mc == null) {
+            return;
+        }
+        try {
+            Object player = cachedPlayerField != null ? cachedPlayerField.get(mc) : null;
+            if (player == null) {
+                return;
+            }
+            ClassLoader cl = mc.getClass().getClassLoader();
+            Object component = createLiteralComponent(cl, text);
+            if (component == null) {
+                return;
+            }
+            for (Method m : player.getClass().getMethods()) {
+                String n = m.getName();
+                Class<?>[] pts = m.getParameterTypes();
+                if (("displayClientMessage".equals(n) || "method_7353".equals(n))
+                        && pts.length == 2
+                        && pts[0].isInstance(component)
+                        && pts[1] == boolean.class) {
+                    m.invoke(player, component, Boolean.FALSE);
+                    return;
+                }
+                if (("sendSystemMessage".equals(n) || "method_43496".equals(n))
+                        && pts.length == 1
+                        && pts[0].isInstance(component)) {
+                    m.invoke(player, component);
+                    return;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static Object createLiteralComponent(ClassLoader cl, String text) {
+        String[][] candidates = {
+            {"net.minecraft.network.chat.Component", "literal"},
+            {"net.minecraft.class_2561", "method_43470"}
+        };
+        for (String[] cand : candidates) {
+            try {
+                Class<?> cls = Class.forName(cand[0], false, cl);
+                Method m = cls.getMethod(cand[1], String.class);
+                return m.invoke(null, text);
+            } catch (Throwable ignored) {
+            }
+        }
+        return null;
+    }
+
+    private static double invokeDoubleZeroArg(Object target, Method m, double defVal) {
+        if (target == null || m == null) {
+            return defVal;
+        }
+        try {
+            Object res = m.invoke(target);
+            return res instanceof Number ? ((Number) res).doubleValue() : defVal;
+        } catch (Throwable ignored) {
+            return defVal;
+        }
+    }
+
+    private static float invokeFloatZeroArg(Object target, Method m, float defVal) {
+        if (target == null || m == null) {
+            return defVal;
+        }
+        try {
+            Object res = m.invoke(target);
+            return res instanceof Number ? ((Number) res).floatValue() : defVal;
+        } catch (Throwable ignored) {
+            return defVal;
+        }
+    }
+
+    private static boolean invokeBooleanZeroArg(Object target, Method m) {
+        if (target == null || m == null) {
+            return false;
+        }
+        try {
+            Object res = m.invoke(target);
+            return Boolean.TRUE.equals(res);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static Method findThreeDoubleArgMethod(Class<?> startCls, String... methodNames) {
+        for (String methodName : methodNames) {
+            Class<?> cls = startCls;
+            while (cls != null) {
+                for (Method m : cls.getDeclaredMethods()) {
+                    Class<?>[] pts = m.getParameterTypes();
+                    if (methodName.equals(m.getName())
+                            && pts.length == 3
+                            && pts[0] == double.class
+                            && pts[1] == double.class
+                            && pts[2] == double.class) {
+                        try {
+                            m.setAccessible(true);
+                            return m;
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+                cls = cls.getSuperclass();
+            }
+        }
+        return null;
+    }
+
+    private static Method findFloatArgMethod(Class<?> startCls, String... methodNames) {
+        for (String methodName : methodNames) {
+            Class<?> cls = startCls;
+            while (cls != null) {
+                for (Method m : cls.getDeclaredMethods()) {
+                    Class<?>[] pts = m.getParameterTypes();
+                    if (methodName.equals(m.getName())
+                            && pts.length == 1
+                            && pts[0] == float.class) {
+                        try {
+                            m.setAccessible(true);
+                            return m;
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+                cls = cls.getSuperclass();
+            }
+        }
+        return null;
+    }
+
+    private static Method findBooleanArgMethod(Class<?> startCls, String... methodNames) {
+        for (String methodName : methodNames) {
+            Class<?> cls = startCls;
+            while (cls != null) {
+                for (Method m : cls.getDeclaredMethods()) {
+                    Class<?>[] pts = m.getParameterTypes();
+                    if (methodName.equals(m.getName())
+                            && pts.length == 1
+                            && pts[0] == boolean.class) {
+                        try {
+                            m.setAccessible(true);
+                            return m;
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+                cls = cls.getSuperclass();
+            }
+        }
+        return null;
+    }
+
+    private static Method findIntArgMethod(Class<?> startCls, String... methodNames) {
+        for (String methodName : methodNames) {
+            Class<?> cls = startCls;
+            while (cls != null) {
+                for (Method m : cls.getDeclaredMethods()) {
+                    Class<?>[] pts = m.getParameterTypes();
+                    if (methodName.equals(m.getName())
+                            && pts.length == 1
+                            && pts[0] == int.class) {
+                        try {
+                            m.setAccessible(true);
+                            return m;
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+                cls = cls.getSuperclass();
+            }
+        }
+        return null;
     }
 }

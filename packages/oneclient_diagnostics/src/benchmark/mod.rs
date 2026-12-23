@@ -2,6 +2,7 @@ pub mod bench_agent;
 pub mod categories;
 pub mod graphics_api;
 pub mod mod_metadata;
+pub mod scenarios;
 pub mod world_routing;
 
 use std::collections::HashSet;
@@ -18,7 +19,8 @@ pub use bench_agent::{
     BENCHMARK_AGENT_JAR_NAME, BENCHMARK_TELEMETRY_FILE, PreparedBenchmarkAgent,
     RecordedPassTelemetry, SPARK_JAVAAGENT_JAR_NAME, cleanup_benchmark_agent,
     inspect_embedded_agent_entries, prepare_pass_benchmark_agent,
-    prepare_pass_benchmark_agent_with_spark, prepare_spark_javaagent_from_jar, read_pass_telemetry,
+    prepare_pass_benchmark_agent_full, prepare_pass_benchmark_agent_with_spark,
+    prepare_recording_benchmark_agent, prepare_spark_javaagent_from_jar, read_pass_telemetry,
 };
 pub use categories::{
     ModCategory, ModEntry, classify_mod, conflicts_with_vulkanmod, discover_mods_in_dir,
@@ -33,6 +35,14 @@ pub use mod_metadata::{
     inspect_mod_jar_bytes, inspect_mod_jars_parallel, is_implicit_mod_dependency,
     parse_fabric_mod_json, parse_forge_mods_toml, parse_legacy_mcmod_info, parse_quilt_mod_json,
     resolve_required_dependency_closure,
+};
+pub use scenarios::{
+    BENCHMARK_RECORDING_FILE, BENCHMARK_RECORDING_STAGING_FILE, DiagnosticRecording,
+    DiagnosticRecordingTick, DiagnosticScenario, DiagnosticScenarioManifest,
+    SCENARIO_MANIFEST_FILE, SCENARIO_RECORDING_FILE, SCENARIO_WORLD_DIR_NAME,
+    TICK_FLAG_HUD_HIDDEN, TICK_FLAG_SNEAK, TICK_FLAG_SPRINT, TICK_FLAG_SWING,
+    discover_diagnostic_scenarios, discover_diagnostic_scenarios_in, import_staged_recording,
+    presets_root_dir, scenarios_root_dir,
 };
 pub use world_routing::{
     AutoLoadRoute, AutoLoadStrategy, BENCHMARK_TEMP_MARKER, BENCHMARK_WORLD_FOLDER, InjectedWorld,
