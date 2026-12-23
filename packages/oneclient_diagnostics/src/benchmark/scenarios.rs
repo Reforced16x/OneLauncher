@@ -159,7 +159,7 @@ pub fn discover_diagnostic_scenarios_in(
     if let Some(dir) = presets_dir {
         collect_scenarios_from_dir(dir, true, &mut preset_list);
     }
-    preset_list.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    preset_list.sort_by_key(|a| a.name.to_lowercase());
 
     let mut user_list = Vec::new();
     if let Some(dir) = scenarios_dir {
