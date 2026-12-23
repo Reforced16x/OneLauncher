@@ -12,7 +12,8 @@
     "DatapackLoadFailureScreenMixin",
     "DatapackLoadFailureIntermediaryMixin",
     "MinecraftBenchMixin",
-    "MinecraftIntermediaryBenchMixin"
+    "MinecraftIntermediaryBenchMixin",
+    "MinecraftOrnithe189BenchMixin"
   ],
   "injectors": {
     "defaultRequire": 0

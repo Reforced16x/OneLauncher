@@ -170,6 +170,14 @@ pub fn resolve_auto_load_route(
             loader.get_format_name()
         );
         let jvm_arg = format!("-D{LEGACY_AUTOJOIN_JVM_PROP}={world_folder}");
+        let summary = match loader {
+            GameLoader::Fabric | GameLoader::Ornithe | GameLoader::Quilt => {
+                format!("Built-in Harness Auto-Join ({loader} {mc_version} -> '{world_folder}')")
+            }
+            _ => format!(
+                "Legacy Auto-Join Hook ({loader} {mc_version} -> {helper_jar_name} + {LEGACY_AUTOJOIN_CONFIG_FILE})"
+            ),
+        };
         return AutoLoadRoute {
             mc_version: mc_version.to_string(),
             loader,
@@ -180,9 +188,7 @@ pub fn resolve_auto_load_route(
                 helper_jar_name: helper_jar_name.clone(),
                 jvm_arg,
             },
-            summary: format!(
-                "Legacy Auto-Join Hook ({loader} {mc_version} -> {helper_jar_name} + {LEGACY_AUTOJOIN_CONFIG_FILE})"
-            ),
+            summary,
         };
     }
 
@@ -287,9 +293,6 @@ pub fn inject_benchmark_world_with_versions_dir(
     let source = if let Some(template) = resolve_benchmark_world_template(explicit_template, mc_version) {
         copy_dir_recursive(&template, &destination)?;
         WorldInjectionSource::CustomTemplate(template)
-    } else if let Some(existing_save) = find_reusable_save(&saves_dir, &version_spec) {
-        copy_dir_recursive(&existing_save, &destination)?;
-        WorldInjectionSource::ClonedExistingSave(existing_save)
     } else {
         let level_dat = synthesize_versioned_level_dat(&version_spec);
         fs::write(destination.join("level.dat"), level_dat)?;
@@ -640,37 +643,6 @@ fn lookup_builtin_world_version(mc_version: &str) -> WorldVersionSpec {
             || parse_weekly_snapshot(clean).is_some(),
         uses_split_world_gen_saved_data: split_world_gen,
     }
-}
-
-fn find_reusable_save(saves_dir: &Path, spec: &WorldVersionSpec) -> Option<PathBuf> {
-    // Modern Minecraft tracks mod/worldgen registries inside saves; cloning any existing save
-    // risks triggering "Missing content detected!" in Pass 2 (Vanilla) or Pass 3 (Safe Mode).
-    // Always synthesize a clean pure-vanilla flat world on modern versions.
-    if spec.data_version.is_some() {
-        return None;
-    }
-
-    let mut candidates: Vec<PathBuf> = fs::read_dir(saves_dir)
-        .ok()?
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.is_dir()
-                && path.file_name().and_then(|n| n.to_str()) != Some(BENCHMARK_WORLD_FOLDER)
-                && path.join("level.dat").is_file()
-                && !path.join(BENCHMARK_TEMP_MARKER).is_file()
-        })
-        .collect();
-    candidates.sort();
-
-    for candidate in candidates {
-        let level_dat = candidate.join("level.dat");
-        if read_level_dat_data_version(&level_dat).is_none() {
-            return Some(candidate);
-        }
-    }
-
-    None
 }
 
 /// Reads `Data.DataVersion` from uncompressed or gzip-stored `level.dat` bytes when present.
@@ -1071,26 +1043,30 @@ mod tests {
         cleanup_injected_world(&injected).unwrap();
         assert!(!injected.world_dir.exists());
 
-        // Tier 2: clones an existing user save without touching the original
+        // Existing user saves (including deflate-compressed modern 26.x worlds in a shared `.minecraft/saves`)
+        // must never be cloned into legacy 1.8.9 benchmarks; synthesize a clean 1.8.9 level.dat instead.
         let user_save = game_dir.join("saves").join("MySurvivalWorld");
         fs::create_dir_all(&user_save).unwrap();
-        fs::write(user_save.join("level.dat"), b"existing-save-nbt").unwrap();
+        fs::write(user_save.join("level.dat"), b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x00\xedmodern-deflate").unwrap();
         fs::write(user_save.join("session.lock"), b"lock").unwrap();
 
-        let injected_t2 = inject_benchmark_world(&game_dir, None, "1.8.9").unwrap();
-        assert_eq!(
-            injected_t2.source,
-            WorldInjectionSource::ClonedExistingSave(user_save.clone())
-        );
-        assert_eq!(
-            fs::read(injected_t2.world_dir.join("level.dat")).unwrap(),
-            b"existing-save-nbt"
-        );
-        assert!(!injected_t2.world_dir.join("session.lock").exists());
+        let injected_legacy = inject_benchmark_world(&game_dir, None, "1.8.9").unwrap();
+        assert_eq!(injected_legacy.source, WorldInjectionSource::SynthesizedMinimalFlat);
+        let legacy_level_bytes = fs::read(injected_legacy.world_dir.join("level.dat")).unwrap();
+        assert!(legacy_level_bytes.windows(b"generatorName".len()).any(|w| w == b"generatorName"));
+        assert!(!injected_legacy.world_dir.join("session.lock").exists());
 
-        cleanup_injected_world(&injected_t2).unwrap();
-        assert!(!injected_t2.world_dir.exists());
+        cleanup_injected_world(&injected_legacy).unwrap();
+        assert!(!injected_legacy.world_dir.exists());
         assert!(user_save.join("level.dat").is_file());
+
+        // PR #24 invariant: never overwrite an unmarked user save named `oneclient_perf_benchmark`.
+        let unmarked = game_dir.join("saves").join(BENCHMARK_WORLD_FOLDER);
+        fs::create_dir_all(&unmarked).unwrap();
+        fs::write(unmarked.join("level.dat"), b"user-save").unwrap();
+        let err = inject_benchmark_world(&game_dir, None, "1.8.9").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        fs::remove_dir_all(&unmarked).unwrap();
 
         // Tier 1: explicit static template overrides existing save
         let template = scratch.path().join("static_bench_template");

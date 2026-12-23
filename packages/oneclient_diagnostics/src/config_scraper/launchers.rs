@@ -147,7 +147,10 @@ pub fn scan_prism_root(root: &Path) -> Vec<ScrapedInstanceConfig> {
     let mut results = Vec::new();
     for entry in entries.flatten() {
         let folder = entry.file_name().to_string_lossy().into_owned();
-        if folder.starts_with(['.', '_']) || !entry.path().is_dir() {
+        if folder.starts_with(['.', '_'])
+            || folder.starts_with("Diag Shadow ")
+            || !entry.path().is_dir()
+        {
             continue;
         }
 
@@ -348,7 +351,10 @@ pub fn scan_oneclient_root(root: &Path) -> Vec<ScrapedInstanceConfig> {
     let mut results = Vec::new();
     for entry in entries.flatten() {
         let folder = entry.file_name().to_string_lossy().into_owned();
-        if folder.starts_with(['.', '_']) || !entry.path().is_dir() {
+        if folder.starts_with(['.', '_'])
+            || folder.starts_with("Diag Shadow ")
+            || !entry.path().is_dir()
+        {
             continue;
         }
         let scraped = scrape_instance_dir(LauncherSource::OneClient, folder, &entry.path());
@@ -801,5 +807,33 @@ fn read_pandora_info_json(path: &Path) -> ExtractedProfileMeta {
         java_path,
         jvm_args,
         window_resolution: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scan_oneclient_root_skips_diag_shadow_directories() {
+        let scratch = std::env::temp_dir().join(format!(
+            "oneclient_diag_shadow_skip_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&scratch);
+        let normal = scratch.join("clusters").join("1.8.9 Fabric");
+        let shadow = scratch
+            .join("clusters")
+            .join("Diag Shadow Fabulously Optimized");
+        std::fs::create_dir_all(&normal).unwrap();
+        std::fs::create_dir_all(&shadow).unwrap();
+        std::fs::write(normal.join("options.txt"), "renderDistance:12\n").unwrap();
+        std::fs::write(shadow.join("options.txt"), "renderDistance:8\n").unwrap();
+
+        let results = scan_oneclient_root(&scratch);
+        let names: Vec<&str> = results.iter().map(|r| r.instance_name.as_str()).collect();
+        assert_eq!(names, vec!["1.8.9 Fabric"]);
+
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 }

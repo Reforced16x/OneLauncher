@@ -2253,10 +2253,17 @@ fn mount_external_files_into_shadow(
         let _ = std::fs::copy(&src_options, dst_game_dir.join("options.txt"));
     }
 
+    let src_optionsof = src_game_dir.join("optionsof.txt");
+    if src_optionsof.is_file() {
+        let _ = std::fs::copy(&src_optionsof, dst_game_dir.join("optionsof.txt"));
+    }
+
     let src_config = src_game_dir.join("config");
     if src_config.is_dir() {
         copy_dir_shallow_and_configs(&src_config, &dst_game_dir.join("config"), 2);
     }
+
+    copy_external_mod_state_dirs(src_game_dir, dst_game_dir);
 
     let mut found_spark_jar: Option<PathBuf> = None;
     let src_mods = src_mods_override
@@ -2308,6 +2315,77 @@ fn copy_dir_shallow_and_configs(src: &Path, dst: &Path, depth_left: usize) {
             let _ = std::fs::copy(&path, &dest_path);
         } else if path.is_dir() && depth_left > 0 {
             copy_dir_shallow_and_configs(&path, &dest_path, depth_left - 1);
+        }
+    }
+}
+
+const MAX_EXTERNAL_STATE_FILE_BYTES: u64 = 10 * 1024 * 1024;
+const SKIPPED_EXTERNAL_TOP_LEVEL_DIRS: &[&str] = &[
+    "saves",
+    "logs",
+    "crash-reports",
+    "screenshots",
+    "replay_recordings",
+    "resourcepacks",
+    "texturepacks",
+    "shaderpacks",
+    "server-resource-packs",
+    "mods",
+    "coremods",
+    "config",
+    ".fabric",
+    ".mixin.out",
+    ".oneclient_diag",
+    "libraries",
+    "versions",
+    "assets",
+    "natives",
+    "cache",
+    "backups",
+    "downloads",
+    "runtime",
+];
+
+/// Copies top-level mod state/onboarding directories (such as `SkyclientCosmetics/greeting`,
+/// `OneConfig`, `patcher`, `essential`, `quickplay`) into the temporary shadow game dir so
+/// external instances do not stall on first-run welcome screens.
+fn copy_external_mod_state_dirs(src_game_dir: &Path, dst_game_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(src_game_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if SKIPPED_EXTERNAL_TOP_LEVEL_DIRS
+            .iter()
+            .any(|skip| name.eq_ignore_ascii_case(skip))
+        {
+            continue;
+        }
+        copy_dir_capped(&path, &dst_game_dir.join(entry.file_name()), 2);
+    }
+}
+
+fn copy_dir_capped(src: &Path, dst: &Path, depth_left: usize) {
+    let Ok(entries) = std::fs::read_dir(src) else {
+        return;
+    };
+    let _ = std::fs::create_dir_all(dst);
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let dest_path = dst.join(entry.file_name());
+        if path.is_file() {
+            let within_limit = std::fs::metadata(&path)
+                .map(|m| m.len() <= MAX_EXTERNAL_STATE_FILE_BYTES)
+                .unwrap_or(false);
+            if within_limit {
+                let _ = std::fs::copy(&path, &dest_path);
+            }
+        } else if path.is_dir() && depth_left > 0 {
+            copy_dir_capped(&path, &dest_path, depth_left - 1);
         }
     }
 }
@@ -4446,5 +4524,36 @@ mod tests {
             GraphicsBackend::OpenGl,
         );
         assert!(reduced.graphics_backend_fix.is_none());
+    }
+
+    #[test]
+    fn mount_external_files_copies_optionsof_and_mod_state_dirs_only() {
+        let scratch = std::env::temp_dir().join(format!(
+            "oneclient_mount_ext_state_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&scratch);
+        let src = scratch.join("src");
+        let dst = scratch.join("dst");
+        let dst_mods = dst.join("mods");
+
+        std::fs::create_dir_all(src.join("SkyclientCosmetics")).unwrap();
+        std::fs::create_dir_all(src.join("saves").join("MyWorld")).unwrap();
+        std::fs::create_dir_all(src.join("logs")).unwrap();
+        std::fs::write(src.join("options.txt"), b"fov:1.0\n").unwrap();
+        std::fs::write(src.join("optionsof.txt"), b"ofFastMath:true\n").unwrap();
+        std::fs::write(src.join("SkyclientCosmetics").join("greeting"), b"2\n").unwrap();
+        std::fs::write(src.join("saves").join("MyWorld").join("level.dat"), b"world").unwrap();
+        std::fs::write(src.join("logs").join("latest.log"), b"log").unwrap();
+
+        let _ = mount_external_files_into_shadow(&src, None, &dst, &dst_mods, None).unwrap();
+
+        assert!(dst.join("options.txt").is_file());
+        assert!(dst.join("optionsof.txt").is_file());
+        assert!(dst.join("SkyclientCosmetics").join("greeting").is_file());
+        assert!(!dst.join("saves").exists());
+        assert!(!dst.join("logs").exists());
+
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 }

@@ -1,10 +1,14 @@
 package oneclient.diag;
 
+import java.io.File;
 import java.io.RandomAccessFile;
 import java.lang.instrument.Instrumentation;
 import java.lang.management.GarbageCollectorMXBean;
 import java.lang.management.ManagementFactory;
 import java.lang.management.MemoryUsage;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -20,9 +24,11 @@ import java.util.regex.Pattern;
  * instances (e.g. Forge 1.8.9, NeoForge, Vanilla). Zero external library dependencies.
  */
 public final class BenchAgentPremain {
+    private static final String BENCHMARK_WORLD_MARKER = ".oneclient_diag_temp";
+
     private BenchAgentPremain() {}
 
-    public static void premain(String agentArgs, Instrumentation inst) {
+    public static void premain(String agentArgs, final Instrumentation inst) {
         final Config cfg = loadConfig();
         if (!cfg.active) {
             return;
@@ -44,7 +50,7 @@ public final class BenchAgentPremain {
                         new Runnable() {
                             @Override
                             public void run() {
-                                runMonitor(cfg);
+                                runMonitor(cfg, inst);
                             }
                         },
                         "oneclient-diag-premain-monitor");
@@ -52,9 +58,9 @@ public final class BenchAgentPremain {
         runner.start();
     }
 
-    private static void runMonitor(Config cfg) {
+    private static void runMonitor(Config cfg, Instrumentation inst) {
         try {
-            waitForWorldOrBoot(45_000L);
+            Object mc = waitForWorldOrBoot(cfg, inst, 60_000L);
             if (cfg.warmupSecs > 0) {
                 Thread.sleep(cfg.warmupSecs * 1000L);
             }
@@ -64,8 +70,28 @@ public final class BenchAgentPremain {
             long peakHeapBytes = 0L;
             long lastGcMs = readTotalGcMillis();
             long maxGcDeltaMs = 0L;
+            double fpsSum = 0.0;
+            long fpsCount = 0L;
+            double msptSum = 0.0;
+            long msptCount = 0L;
 
             while (System.currentTimeMillis() < endMs) {
+                if (mc == null && inst != null) {
+                    mc = resolveMinecraftInstance(inst);
+                }
+                if (mc != null) {
+                    int fps = readDebugFps(mc);
+                    if (fps > 0) {
+                        fpsSum += (double) fps;
+                        fpsCount++;
+                    }
+                    Double mspt = readServerMspt(mc);
+                    if (mspt != null && mspt.doubleValue() >= 0.0 && mspt.doubleValue() < 10_000.0) {
+                        msptSum += mspt.doubleValue();
+                        msptCount++;
+                    }
+                }
+
                 try {
                     MemoryUsage usage = ManagementFactory.getMemoryMXBean().getHeapMemoryUsage();
                     if (usage.getUsed() > peakHeapBytes) {
@@ -86,9 +112,17 @@ public final class BenchAgentPremain {
                 Thread.sleep(250L);
             }
 
-            writeFallbackTelemetry(cfg, peakHeapBytes, maxGcDeltaMs);
+            Double avgFps = fpsCount > 0L ? Double.valueOf(fpsSum / fpsCount) : null;
+            Double msptAvg = msptCount > 0L ? Double.valueOf(msptSum / msptCount) : null;
+            writeFallbackTelemetry(cfg, mc, peakHeapBytes, maxGcDeltaMs, avgFps, msptAvg);
             System.out.println(
-                    "[OneClient-Diag] Premain monitor finishing pass=" + cfg.passId + "; exiting JVM.");
+                    "[OneClient-Diag] Premain monitor finishing pass="
+                            + cfg.passId
+                            + " (avgFps="
+                            + (avgFps == null ? "null" : String.format(Locale.ROOT, "%.2f", avgFps))
+                            + ", mspt="
+                            + (msptAvg == null ? "null" : String.format(Locale.ROOT, "%.2f", msptAvg))
+                            + "); shutting down.");
 
             Thread watchdog =
                     new Thread(
@@ -106,20 +140,56 @@ public final class BenchAgentPremain {
             watchdog.setDaemon(true);
             watchdog.start();
 
-            System.exit(0);
+            if (!tryShutdownMinecraftOnClientThread(mc)) {
+                System.exit(0);
+            }
         } catch (InterruptedException ignored) {
         } catch (Throwable err) {
             System.err.println("[OneClient-Diag] Premain monitor error: " + err);
         }
     }
 
-    private static void waitForWorldOrBoot(long maxWaitMs) throws InterruptedException {
+    private static Object waitForWorldOrBoot(
+            Config cfg, Instrumentation inst, long maxWaitMs) throws InterruptedException {
         Path latestLog = Paths.get("logs", "latest.log");
         long start = System.currentTimeMillis();
-        long stableFallbackDeadline = start + 18_000L;
+        long stableFallbackDeadline = start + 25_000L;
         long lastOffset = 0L;
+        boolean autoJoinAttempted = false;
+        Object mc = null;
 
         while (System.currentTimeMillis() - start < maxWaitMs) {
+            if (mc == null && inst != null) {
+                mc = resolveMinecraftInstance(inst);
+            }
+
+            if (mc != null) {
+                Object world = readFieldValue(mc, "field_71441_e", "theWorld");
+                Object player = readFieldValue(mc, "field_71439_g", "thePlayer");
+                if (world != null && player != null) {
+                    disablePauseOnLostFocus(mc);
+                    System.out.println(
+                            "[OneClient-Diag] Premain detected world entered for pass="
+                                    + cfg.passId);
+                    return mc;
+                }
+
+                Object screen = readFieldValue(mc, "field_71462_r", "currentScreen");
+                if (!autoJoinAttempted
+                        && screen != null
+                        && cfg.autoJoinWorld != null
+                        && !cfg.autoJoinWorld.isEmpty()) {
+                    File gameDir = resolveGameDir(mc);
+                    File worldDir = new File(new File(gameDir, "saves"), cfg.autoJoinWorld);
+                    if (new File(worldDir, "level.dat").isFile()
+                            && new File(worldDir, BENCHMARK_WORLD_MARKER).isFile()) {
+                        autoJoinAttempted = true;
+                        tryAutoJoinForgeWorld(mc, cfg.autoJoinWorld);
+                        stableFallbackDeadline = System.currentTimeMillis() + 30_000L;
+                    }
+                }
+            }
+
             if (Files.isRegularFile(latestLog)) {
                 try {
                     long len = Files.size(latestLog);
@@ -136,30 +206,316 @@ public final class BenchAgentPremain {
                                 raf.readFully(buf);
                             }
                             lastOffset = readFrom + toRead;
-                            String chunk = new String(buf, StandardCharsets.UTF_8).toLowerCase(Locale.ROOT);
+                            String chunk =
+                                    new String(buf, StandardCharsets.UTF_8).toLowerCase(Locale.ROOT);
                             if (chunk.contains("logged in")
                                     || chunk.contains("joined game")
                                     || chunk.contains("preparing start region")
                                     || chunk.contains("saving chunks")
                                     || chunk.contains("changing view distance")) {
-                                return;
+                                return mc;
                             }
                         }
                     }
                 } catch (Throwable ignored) {
                 }
             }
-            if (System.currentTimeMillis() >= stableFallbackDeadline) {
-                return;
+
+            if (mc == null && System.currentTimeMillis() >= stableFallbackDeadline) {
+                return null;
             }
             Thread.sleep(500L);
         }
+        return mc;
+    }
+
+    private static Class<?> findLoadedMinecraftClass(Instrumentation inst) {
+        if (inst == null) {
+            return null;
+        }
+        try {
+            Class<?>[] loaded = inst.getAllLoadedClasses();
+            for (int i = 0; i < loaded.length; i++) {
+                Class<?> c = loaded[i];
+                if (c != null && "net.minecraft.client.Minecraft".equals(c.getName())) {
+                    return c;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static Object resolveMinecraftInstance(Instrumentation inst) {
+        Class<?> mcCls = findLoadedMinecraftClass(inst);
+        if (mcCls == null) {
+            return null;
+        }
+        String[] getters = {"func_71410_x", "getMinecraft", "getInstance"};
+        for (int i = 0; i < getters.length; i++) {
+            try {
+                Method m = mcCls.getMethod(getters[i]);
+                Object val = m.invoke(null);
+                if (val != null) {
+                    return val;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return null;
+    }
+
+    private static void tryAutoJoinForgeWorld(final Object mc, final String worldFolder) {
+        final Method launchMethod =
+                findLaunchIntegratedServerMethod(
+                        mc.getClass(), "func_71371_a", "launchIntegratedServer");
+        if (launchMethod == null) {
+            System.err.println(
+                    "[OneClient-Diag] Premain could not locate launchIntegratedServer on "
+                            + mc.getClass().getName());
+            return;
+        }
+
+        Runnable task =
+                new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            System.out.println(
+                                    "[OneClient-Diag] Premain auto-joining Forge world: "
+                                            + worldFolder);
+                            launchMethod.invoke(mc, new Object[] {worldFolder, worldFolder, null});
+                        } catch (Throwable err) {
+                            System.err.println(
+                                    "[OneClient-Diag] Premain auto-join failed: " + err);
+                        }
+                    }
+                };
+        scheduleOnClientThread(mc, task);
+    }
+
+    private static boolean tryShutdownMinecraftOnClientThread(final Object mc) {
+        if (mc == null) {
+            return false;
+        }
+        final Method stopMethod = findZeroArgMethod(mc.getClass(), "func_71400_g", "shutdown");
+        if (stopMethod == null) {
+            return false;
+        }
+        Runnable task =
+                new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            stopMethod.invoke(mc, new Object[0]);
+                        } catch (Throwable ignored) {
+                            System.exit(0);
+                        }
+                    }
+                };
+        return scheduleOnClientThread(mc, task);
+    }
+
+    private static boolean scheduleOnClientThread(Object mc, Runnable task) {
+        Method sched = findRunnableOneArgMethod(mc.getClass(), "func_152344_a", "addScheduledTask");
+        if (sched == null) {
+            return false;
+        }
+        try {
+            sched.invoke(mc, new Object[] {task});
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static void disablePauseOnLostFocus(Object mc) {
+        try {
+            Object settings = readFieldValue(mc, "field_71474_y", "gameSettings");
+            if (settings == null) {
+                return;
+            }
+            Field pauseField = findAccessibleField(settings.getClass(), "field_82881_y", "pauseOnLostFocus");
+            if (pauseField != null && pauseField.getBoolean(settings)) {
+                pauseField.setBoolean(settings, false);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static File resolveGameDir(Object mc) {
+        Object val = readFieldValue(mc, "field_71412_D", "mcDataDir");
+        if (val instanceof File) {
+            return (File) val;
+        }
+        return new File(".");
+    }
+
+    private static int readDebugFps(Object mc) {
+        try {
+            Method m = findZeroArgMethod(mc.getClass(), "func_175610_ah", "getDebugFPS");
+            if (m != null) {
+                Object val = m.invoke(null, new Object[0]);
+                if (val instanceof Number) {
+                    return ((Number) val).intValue();
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            Field f = findAccessibleField(mc.getClass(), "field_71470_ab", "debugFPS");
+            if (f != null) {
+                Object val = Modifier.isStatic(f.getModifiers()) ? f.get(null) : f.get(mc);
+                if (val instanceof Number) {
+                    return ((Number) val).intValue();
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return 0;
+    }
+
+    private static Double readServerMspt(Object mc) {
+        try {
+            Object server = null;
+            Method getSrv = findZeroArgMethod(mc.getClass(), "func_71401_C", "getIntegratedServer");
+            if (getSrv != null) {
+                server = getSrv.invoke(mc, new Object[0]);
+            }
+            if (server == null) {
+                server = readFieldValue(mc, "field_71437_Z", "theIntegratedServer");
+            }
+            if (server == null) {
+                return null;
+            }
+            Object raw = readFieldValue(server, "field_71311_j", "tickTimeArray");
+            if (raw instanceof long[]) {
+                long[] ticks = (long[]) raw;
+                double sum = 0.0;
+                int count = 0;
+                for (int i = 0; i < ticks.length; i++) {
+                    if (ticks[i] > 0L) {
+                        sum += (double) ticks[i];
+                        count++;
+                    }
+                }
+                if (count > 0) {
+                    return Double.valueOf((sum / count) / 1_000_000.0);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static Object readFieldValue(Object target, String... names) {
+        Field f = findAccessibleField(target.getClass(), names);
+        if (f == null) {
+            return null;
+        }
+        try {
+            return f.get(target);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static Field findAccessibleField(Class<?> cls, String... names) {
+        for (int i = 0; i < names.length; i++) {
+            Class<?> cur = cls;
+            while (cur != null) {
+                try {
+                    Field f = cur.getDeclaredField(names[i]);
+                    f.setAccessible(true);
+                    return f;
+                } catch (NoSuchFieldException ignored) {
+                    cur = cur.getSuperclass();
+                } catch (Throwable ignored) {
+                    break;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static Method findZeroArgMethod(Class<?> startCls, String... methodNames) {
+        for (int i = 0; i < methodNames.length; i++) {
+            Class<?> cur = startCls;
+            while (cur != null) {
+                try {
+                    Method m = cur.getDeclaredMethod(methodNames[i], new Class<?>[0]);
+                    m.setAccessible(true);
+                    return m;
+                } catch (NoSuchMethodException ignored) {
+                    cur = cur.getSuperclass();
+                } catch (Throwable ignored) {
+                    break;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static Method findRunnableOneArgMethod(Class<?> startCls, String... methodNames) {
+        for (int i = 0; i < methodNames.length; i++) {
+            Class<?> cur = startCls;
+            while (cur != null) {
+                Method[] methods = cur.getDeclaredMethods();
+                for (int j = 0; j < methods.length; j++) {
+                    Method m = methods[j];
+                    Class<?>[] pts = m.getParameterTypes();
+                    if (methodNames[i].equals(m.getName())
+                            && pts.length == 1
+                            && pts[0] == Runnable.class) {
+                        try {
+                            m.setAccessible(true);
+                            return m;
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+                cur = cur.getSuperclass();
+            }
+        }
+        return null;
+    }
+
+    private static Method findLaunchIntegratedServerMethod(
+            Class<?> startCls, String... methodNames) {
+        for (int i = 0; i < methodNames.length; i++) {
+            Class<?> cur = startCls;
+            while (cur != null) {
+                Method[] methods = cur.getDeclaredMethods();
+                for (int j = 0; j < methods.length; j++) {
+                    Method m = methods[j];
+                    Class<?>[] pts = m.getParameterTypes();
+                    if (methodNames[i].equals(m.getName())
+                            && pts.length == 3
+                            && pts[0] == String.class
+                            && pts[1] == String.class) {
+                        try {
+                            m.setAccessible(true);
+                            return m;
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+                cur = cur.getSuperclass();
+            }
+        }
+        return null;
     }
 
     private static void writeFallbackTelemetry(
-            Config cfg, long peakHeapBytes, long maxGcDeltaMs) {
+            Config cfg,
+            Object mc,
+            long peakHeapBytes,
+            long maxGcDeltaMs,
+            Double avgFps,
+            Double msptAvg) {
         try {
-            Path outPath = Paths.get("oneclient_diag_telemetry.json");
+            File baseDir = mc != null ? resolveGameDir(mc) : new File(".");
+            Path outPath = baseDir.toPath().resolve("oneclient_diag_telemetry.json");
             if (Files.isRegularFile(outPath)) {
                 return;
             }
@@ -178,22 +534,41 @@ public final class BenchAgentPremain {
                 MemoryUsage heap = ManagementFactory.getMemoryMXBean().getHeapMemoryUsage();
                 long usedMb = heap.getUsed() / (1024L * 1024L);
                 long maxMb = heap.getMax() / (1024L * 1024L);
-                f3Lines.add("Mem: " + usedMb + " / " + maxMb + " MiB (Peak: " + (peakHeapMb == null ? usedMb : peakHeapMb.longValue()) + " MiB)");
+                f3Lines.add(
+                        "Mem: "
+                                + usedMb
+                                + " / "
+                                + maxMb
+                                + " MiB (Peak: "
+                                + (peakHeapMb == null ? usedMb : peakHeapMb.longValue())
+                                + " MiB)");
             } catch (Throwable ignored) {
+            }
+            if (avgFps != null) {
+                f3Lines.add(String.format(Locale.ROOT, "Debug FPS Avg: %.1f", avgFps));
+            }
+            if (msptAvg != null) {
+                f3Lines.add(
+                        String.format(
+                                Locale.ROOT, "Integrated Server Avg MSPT: %.2f ms", msptAvg));
             }
 
             StringBuilder sb = new StringBuilder();
             sb.append("{\n");
             sb.append("  \"pass_id\": \"").append(escapeJson(cfg.passId)).append("\",\n");
             sb.append("  \"frames_sampled\": null,\n");
-            sb.append("  \"avg_fps\": null,\n");
+            sb.append("  \"avg_fps\": ")
+                    .append(avgFps == null ? "null" : String.format(Locale.ROOT, "%.2f", avgFps))
+                    .append(",\n");
             sb.append("  \"one_percent_low_fps\": null,\n");
             sb.append("  \"zero_point_one_percent_low_fps\": null,\n");
             sb.append("  \"frame_time_p95_ms\": null,\n");
             sb.append("  \"frame_time_p99_ms\": null,\n");
             sb.append("  \"stutter_count_33ms\": null,\n");
             sb.append("  \"stutter_count_50ms\": null,\n");
-            sb.append("  \"mspt_avg\": null,\n");
+            sb.append("  \"mspt_avg\": ")
+                    .append(msptAvg == null ? "null" : String.format(Locale.ROOT, "%.2f", msptAvg))
+                    .append(",\n");
             sb.append("  \"gc_pause_ms_max\": ")
                     .append(String.format(Locale.ROOT, "%.2f", Double.valueOf((double) maxGcDeltaMs)))
                     .append(",\n");
@@ -236,6 +611,7 @@ public final class BenchAgentPremain {
         String passId = "unknown";
         int warmupSecs = 15;
         int durationSecs = 30;
+        String autoJoinWorld = "";
     }
 
     private static Config loadConfig() {
@@ -244,12 +620,16 @@ public final class BenchAgentPremain {
         String propPass = System.getProperty("oneclient.diag.passId", "");
         String propWarmup = System.getProperty("oneclient.diag.warmupSecs", "");
         String propDuration = System.getProperty("oneclient.diag.durationSecs", "");
+        String propAutoJoin = System.getProperty("oneclient.diag.autoJoinWorld", "");
 
         if ("true".equalsIgnoreCase(propActive.trim())) {
             cfg.active = true;
         }
         if (!propPass.trim().isEmpty()) {
             cfg.passId = propPass.trim();
+        }
+        if (!propAutoJoin.trim().isEmpty()) {
+            cfg.autoJoinWorld = propAutoJoin.trim();
         }
         cfg.warmupSecs = parsePositiveInt(propWarmup, cfg.warmupSecs);
         cfg.durationSecs = parsePositiveInt(propDuration, cfg.durationSecs);
@@ -281,6 +661,20 @@ public final class BenchAgentPremain {
                 }
             }
         } catch (Throwable ignored) {
+        }
+
+        if (cfg.autoJoinWorld.isEmpty()) {
+            try {
+                Path ajFile = Paths.get("config", "oneclient_diag_autojoin.json");
+                if (Files.isRegularFile(ajFile)) {
+                    String json = new String(Files.readAllBytes(ajFile), StandardCharsets.UTF_8);
+                    String wf = matchJsonString(json, "world_folder");
+                    if (wf != null && !wf.trim().isEmpty()) {
+                        cfg.autoJoinWorld = wf.trim();
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
         }
         return cfg;
     }

@@ -68,6 +68,11 @@ public final class BenchRuntime {
     private static double msptSum;
     private static long msptCount;
     private static long peakHeapBytes;
+    private static volatile String autoJoinWorld = "";
+    private static boolean autoJoinAttempted;
+    private static boolean autoJoinMissingWorldLogged;
+    private static boolean autoJoinMissingMethodLogged;
+    private static int autoJoinWaitTicks;
     private static long lastTotalGcMs = -1L;
     private static long maxGcTickDeltaMs;
     private static boolean fallbackThreadStarted;
@@ -91,6 +96,7 @@ public final class BenchRuntime {
     private static Field cachedServerField;
     private static Method cachedServerAvgTickNanosMethod;
     private static Method cachedServerAvgTickMsMethod;
+    private static Field cachedServerTickTimesField;
 
     private static final Set<Object> clickedScreens =
             Collections.newSetFromMap(new IdentityHashMap<>());
@@ -140,12 +146,16 @@ public final class BenchRuntime {
         String propPass = System.getProperty("oneclient.diag.passId", "");
         String propWarmup = System.getProperty("oneclient.diag.warmupSecs", "");
         String propDuration = System.getProperty("oneclient.diag.durationSecs", "");
+        String propAutoJoin = System.getProperty("oneclient.diag.autoJoinWorld", "");
 
         if ("true".equalsIgnoreCase(propActive.trim())) {
             active = true;
         }
         if (!propPass.trim().isEmpty()) {
             passId = propPass.trim();
+        }
+        if (!propAutoJoin.trim().isEmpty()) {
+            autoJoinWorld = propAutoJoin.trim();
         }
         warmupSecs = parsePositiveInt(propWarmup, warmupSecs);
         durationSecs = parsePositiveInt(propDuration, durationSecs);
@@ -178,6 +188,21 @@ public final class BenchRuntime {
             }
         } catch (Throwable ignored) {
         }
+
+        if (autoJoinWorld.isEmpty()) {
+            try {
+                Path autoJoinCfg = Paths.get("config", "oneclient_diag_autojoin.json");
+                if (Files.isRegularFile(autoJoinCfg)) {
+                    String json =
+                            new String(Files.readAllBytes(autoJoinCfg), StandardCharsets.UTF_8);
+                    String wf = matchJsonString(json, "world_folder");
+                    if (wf != null && !wf.trim().isEmpty()) {
+                        autoJoinWorld = wf.trim();
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
     }
 
     public static void onRenderFrame(long frameTimeNs) {
@@ -204,6 +229,8 @@ public final class BenchRuntime {
         }
         if (!tickHookConfirmed) {
             tickHookConfirmed = true;
+            System.out.println(
+                    "[OneClient-Diag] Client tick hook active (" + mc.getClass().getName() + ")");
         }
         ensureMcReflectionInitialized(mc);
 
@@ -213,6 +240,7 @@ public final class BenchRuntime {
                     || stage == Stage.CAPTURING) {
                 stage = Stage.WAITING_FOR_WORLD;
             }
+            tryAutoJoinLegacyWorld(mc);
             tryAutoBypassConfirmationScreen(mc);
             return;
         }
@@ -322,16 +350,19 @@ public final class BenchRuntime {
             if (cachedMcClass == cls) {
                 return;
             }
-            cachedLevelField = findAccessibleField(cls, "level", "field_1687");
-            cachedPlayerField = findAccessibleField(cls, "player", "field_1724");
-            cachedOptionsField = findAccessibleField(cls, "options", "field_1690");
+            cachedLevelField = findAccessibleField(cls, "level", "field_1687", "f_26407825");
+            cachedPlayerField = findAccessibleField(cls, "player", "field_1724", "f_28396371");
+            cachedOptionsField = findAccessibleField(cls, "options", "field_1690", "f_58088711");
             if (cachedOptionsField != null) {
                 try {
                     Object opts = cachedOptionsField.get(mc);
                     if (opts != null) {
                         cachedPauseOnLostFocusField =
                                 findAccessibleField(
-                                        opts.getClass(), "pauseOnLostFocus", "field_1837");
+                                        opts.getClass(),
+                                        "pauseOnLostFocus",
+                                        "field_1837",
+                                        "f_30564865");
                     }
                 } catch (Throwable ignored) {
                 }
@@ -348,12 +379,16 @@ public final class BenchRuntime {
                 } catch (Throwable ignored) {
                 }
             }
-            cachedDirectScreenField = findAccessibleField(cls, "screen", "field_1755");
-            cachedDirectSetScreenMethod = findOneArgMethod(cls, "setScreen", "method_1507");
-            cachedGameDirField = findAccessibleField(cls, "gameDirectory", "field_1697");
+            cachedDirectScreenField =
+                    findAccessibleField(cls, "screen", "field_1755", "f_70816363");
+            cachedDirectSetScreenMethod =
+                    findOneArgMethod(cls, "setScreen", "method_1507", "m_52715402");
+            cachedGameDirField =
+                    findAccessibleField(cls, "gameDirectory", "field_1697", "f_25803373");
             cachedGetServerMethod =
-                    findZeroArgMethod(cls, "getSingleplayerServer", "method_1576");
-            cachedServerField = findAccessibleField(cls, "singleplayerServer", "field_1766");
+                    findZeroArgMethod(cls, "getSingleplayerServer", "method_1576", "m_37046522");
+            cachedServerField =
+                    findAccessibleField(cls, "singleplayerServer", "field_1766", "f_54883745");
 
             cachedMcClass = cls;
         }
@@ -380,7 +415,9 @@ public final class BenchRuntime {
             }
             Field pauseField = cachedPauseOnLostFocusField;
             if (pauseField == null) {
-                pauseField = findAccessibleField(opts.getClass(), "pauseOnLostFocus", "field_1837");
+                pauseField =
+                        findAccessibleField(
+                                opts.getClass(), "pauseOnLostFocus", "field_1837", "f_30564865");
                 cachedPauseOnLostFocusField = pauseField;
             }
             if (pauseField != null && pauseField.getBoolean(opts)) {
@@ -417,7 +454,9 @@ public final class BenchRuntime {
             return;
         }
         String simple = screen.getClass().getSimpleName();
-        if (!"PauseScreen".equals(simple) && !"class_433".equals(simple)) {
+        if (!"PauseScreen".equals(simple)
+                && !"class_433".equals(simple)
+                && !"C_55401126".equals(simple)) {
             return;
         }
         try {
@@ -497,6 +536,15 @@ public final class BenchRuntime {
             }
         } catch (Throwable ignored) {
         }
+
+        try {
+            Field fsField = findAccessibleField(mc.getClass(), "f_96101654");
+            if (fsField != null && Boolean.FALSE.equals(fsField.get(mc))) {
+                invokeZeroArgAny(mc, "m_87006267");
+                System.out.println("[OneClient-Diag] Enforced 1.8.9 toggleFullscreen() in-game");
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     private static Object resolveWindow(Object mc) {
@@ -549,7 +597,7 @@ public final class BenchRuntime {
 
     private static Object resolveMinecraftSingleton(ClassLoader cl) {
         String[] candidates = {"net.minecraft.client.Minecraft", "net.minecraft.class_310"};
-        String[] methods = {"getInstance", "method_1551"};
+        String[] methods = {"getInstance", "method_1551", "m_20213497"};
         for (String cn : candidates) {
             try {
                 Class<?> mcCls = Class.forName(cn, false, cl);
@@ -637,6 +685,103 @@ public final class BenchRuntime {
             System.err.println("[OneClient-Diag] Direct screen callback bypass error: " + err);
         }
         return false;
+    }
+
+    private static void tryAutoJoinLegacyWorld(Object mc) {
+        if (autoJoinAttempted
+                || autoJoinWorld == null
+                || autoJoinWorld.isEmpty()
+                || resolveSingleplayerServer(mc) != null) {
+            return;
+        }
+        if (getCurrentScreen(mc) == null) {
+            return;
+        }
+        if (++autoJoinWaitTicks < 10) {
+            return;
+        }
+
+        File gameDir = resolveGameDirectory(mc);
+        File worldDir = new File(new File(gameDir, "saves"), autoJoinWorld);
+        File levelDat = new File(worldDir, "level.dat");
+        File marker = new File(worldDir, BENCHMARK_WORLD_MARKER);
+        if (!levelDat.isFile() || !marker.isFile()) {
+            if (!autoJoinMissingWorldLogged) {
+                autoJoinMissingWorldLogged = true;
+                System.err.println(
+                        "[OneClient-Diag] Skipping legacy auto-join: marked benchmark world missing at "
+                                + worldDir.getAbsolutePath());
+            }
+            return;
+        }
+
+        Method launchMethod =
+                findLegacyLaunchIntegratedServerMethod(
+                        mc.getClass(), "m_16362034", "launchIntegratedServer", "func_71371_a");
+        if (launchMethod == null) {
+            if (!autoJoinMissingMethodLogged) {
+                autoJoinMissingMethodLogged = true;
+                System.err.println(
+                        "[OneClient-Diag] Skipping legacy auto-join: launchIntegratedServer not found on "
+                                + mc.getClass().getName());
+            }
+            return;
+        }
+
+        autoJoinAttempted = true;
+        System.out.println(
+                "[OneClient-Diag] Auto-joining legacy benchmark world: " + autoJoinWorld);
+        try {
+            launchMethod.invoke(mc, autoJoinWorld, autoJoinWorld, null);
+        } catch (Throwable err) {
+            System.err.println("[OneClient-Diag] Legacy world auto-join failed: " + err);
+        }
+    }
+
+    private static Method findLegacyLaunchIntegratedServerMethod(
+            Class<?> startCls, String... methodNames) {
+        for (String methodName : methodNames) {
+            Class<?> cls = startCls;
+            while (cls != null) {
+                for (Method m : cls.getDeclaredMethods()) {
+                    Class<?>[] pts = m.getParameterTypes();
+                    if (methodName.equals(m.getName())
+                            && pts.length == 3
+                            && pts[0] == String.class
+                            && pts[1] == String.class) {
+                        try {
+                            m.setAccessible(true);
+                            return m;
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+                cls = cls.getSuperclass();
+            }
+        }
+        return null;
+    }
+
+    private static Method findRunnableOneArgMethod(Class<?> startCls, String... methodNames) {
+        for (String methodName : methodNames) {
+            Class<?> cls = startCls;
+            while (cls != null) {
+                for (Method m : cls.getDeclaredMethods()) {
+                    Class<?>[] pts = m.getParameterTypes();
+                    if (methodName.equals(m.getName())
+                            && pts.length == 1
+                            && pts[0] == Runnable.class) {
+                        try {
+                            m.setAccessible(true);
+                            return m;
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+                cls = cls.getSuperclass();
+            }
+        }
+        return null;
     }
 
     private static void tryAutoBypassConfirmationScreen(Object mc) {
@@ -802,8 +947,14 @@ public final class BenchRuntime {
             Object levelId =
                     storage != null
                             ? invokeZeroArgAny(storage, "getLevelId", "method_27005")
-                            // Before 1.16
-                            : invokeZeroArgAny(server, "getLevelIdName", "method_3865");
+                            // Before 1.16 (incl. Ornithe 1.8.9 `m_40564110` / `f_03953195`)
+                            : invokeZeroArgAny(server, "getLevelIdName", "method_3865", "m_40564110");
+            if (levelId == null) {
+                Field folderField = findAccessibleField(server.getClass(), "f_03953195");
+                if (folderField != null) {
+                    levelId = folderField.get(server);
+                }
+            }
             Path marker =
                     resolveGameDirectory(mc)
                             .toPath()
@@ -826,39 +977,72 @@ public final class BenchRuntime {
     private static boolean dispatchServerCommand(Object mc, final String command) {
         try {
             final Object server = resolveSingleplayerServer(mc);
-            if (!(server instanceof Executor)) {
+            if (server == null) {
                 return false;
             }
-            ((Executor) server)
-                    .execute(
-                            () -> {
-                                try {
-                                    Object commands =
-                                            invokeZeroArgAny(
-                                                    server, "getCommands", "method_3734");
-                                    Object sourceStack =
-                                            invokeZeroArgAny(
-                                                    server,
-                                                    "createCommandSourceStack",
-                                                    "method_3739");
-                                    if (commands == null || sourceStack == null) {
-                                        return;
+            if (server instanceof Executor) {
+                ((Executor) server)
+                        .execute(
+                                () -> {
+                                    try {
+                                        Object commands =
+                                                invokeZeroArgAny(
+                                                        server, "getCommands", "method_3734");
+                                        Object sourceStack =
+                                                invokeZeroArgAny(
+                                                        server,
+                                                        "createCommandSourceStack",
+                                                        "method_3739");
+                                        if (commands == null || sourceStack == null) {
+                                            return;
+                                        }
+                                        Method perform =
+                                                findCommandMethod(
+                                                        commands.getClass(),
+                                                        sourceStack,
+                                                        "performPrefixedCommand",
+                                                        "method_44252",
+                                                        "performCommand",
+                                                        "method_9249");
+                                        if (perform != null) {
+                                            perform.invoke(commands, sourceStack, command);
+                                        }
+                                    } catch (Throwable ignored) {
                                     }
-                                    Method perform =
-                                            findCommandMethod(
-                                                    commands.getClass(),
-                                                    sourceStack,
-                                                    "performPrefixedCommand",
-                                                    "method_44252",
-                                                    "performCommand",
-                                                    "method_9249");
-                                    if (perform != null) {
-                                        perform.invoke(commands, sourceStack, command);
+                                });
+                return true;
+            } else {
+                Method addScheduledTask =
+                        findRunnableOneArgMethod(server.getClass(), "m_78135006");
+                if (addScheduledTask == null) {
+                    return false;
+                }
+                Runnable task =
+                        () -> {
+                            try {
+                                Object cmdMgr = invokeZeroArgAny(server, "m_27636421");
+                                if (cmdMgr == null) {
+                                    Field f =
+                                            findAccessibleField(server.getClass(), "f_64434672");
+                                    if (f != null) {
+                                        cmdMgr = f.get(server);
                                     }
-                                } catch (Throwable ignored) {
                                 }
-                            });
-            return true;
+                                if (cmdMgr == null) {
+                                    return;
+                                }
+                                Method execMethod =
+                                        findCommandMethod(
+                                                cmdMgr.getClass(), server, "m_64252524");
+                                if (execMethod != null) {
+                                    execMethod.invoke(cmdMgr, server, command);
+                                }
+                            } catch (Throwable ignored) {
+                            }
+                        };
+                addScheduledTask.invoke(server, task);
+                return true;
+            }
         } catch (Throwable ignored) {
             return false;
         }
@@ -899,7 +1083,9 @@ public final class BenchRuntime {
     private static Double readServerMspt(Object server) {
         try {
             Method nanosMethod = cachedServerAvgTickNanosMethod;
-            if (nanosMethod == null && cachedServerAvgTickMsMethod == null) {
+            if (nanosMethod == null
+                    && cachedServerAvgTickMsMethod == null
+                    && cachedServerTickTimesField == null) {
                 nanosMethod =
                         findZeroArgMethod(
                                 server.getClass(), "getAverageTickTimeNanos", "method_54834");
@@ -912,6 +1098,11 @@ public final class BenchRuntime {
                                     "getCurrentSmoothedTickTime",
                                     "getAverageTickTime",
                                     "method_54832");
+                    if (cachedServerAvgTickMsMethod == null) {
+                        cachedServerTickTimesField =
+                                findAccessibleField(
+                                        server.getClass(), "f_25885353", "tickTimeArray");
+                    }
                 }
             }
             if (cachedServerAvgTickNanosMethod != null) {
@@ -924,6 +1115,25 @@ public final class BenchRuntime {
                 Object val = cachedServerAvgTickMsMethod.invoke(server);
                 if (val instanceof Number) {
                     return Double.valueOf(((Number) val).doubleValue());
+                }
+            }
+            if (cachedServerTickTimesField != null) {
+                Object raw = cachedServerTickTimesField.get(server);
+                if (raw instanceof long[]) {
+                    long[] ticks = (long[]) raw;
+                    if (ticks.length > 0) {
+                        double sum = 0.0;
+                        int count = 0;
+                        for (long t : ticks) {
+                            if (t > 0L) {
+                                sum += (double) t;
+                                count++;
+                            }
+                        }
+                        if (count > 0) {
+                            return Double.valueOf((sum / count) / 1_000_000.0);
+                        }
+                    }
                 }
             }
         } catch (Throwable ignored) {
@@ -962,11 +1172,11 @@ public final class BenchRuntime {
         if (mc == null) {
             return 0;
         }
-        Object res = invokeZeroArgAny(mc, "getFps", "method_47599");
+        Object res = invokeZeroArgAny(mc, "getFps", "method_47599", "m_10005242");
         if (res instanceof Number) {
             return ((Number) res).intValue();
         }
-        Field staticFps = findAccessibleField(mc.getClass(), "fps", "field_1738");
+        Field staticFps = findAccessibleField(mc.getClass(), "fps", "field_1738", "f_78126936");
         if (staticFps != null) {
             try {
                 Object val =
@@ -1199,7 +1409,12 @@ public final class BenchRuntime {
         if (mc != null) {
             Method stopMethod =
                     findZeroArgMethod(
-                            mc.getClass(), "scheduleStop", "method_1592", "stop", "method_1490");
+                            mc.getClass(),
+                            "scheduleStop",
+                            "method_1592",
+                            "stop",
+                            "method_1490",
+                            "m_12353564");
             if (stopMethod != null) {
                 try {
                     stopMethod.invoke(mc);
@@ -1292,15 +1507,16 @@ public final class BenchRuntime {
         try {
             Object overlay = resolveDebugOverlay(mc);
             if (overlay != null) {
-                // Attempt 1: MC 1.20 - 1.21.10 DebugScreenOverlay / DebugHud list getters
+                // Attempt 1: MC 1.20 - 1.21.10 DebugScreenOverlay / DebugHud & 1.8.9 Ornithe list getters
                 appendStringCollection(
                         collected, invokeZeroArgAny(overlay, "getDebugInfo"));
                 appendStringCollection(
                         collected,
-                        invokeZeroArgAny(overlay, "getGameInformation", "method_1835"));
+                        invokeZeroArgAny(overlay, "getGameInformation", "method_1835", "m_05947706"));
                 appendStringCollection(
                         collected,
-                        invokeZeroArgAny(overlay, "getSystemInformation", "method_1839"));
+                        invokeZeroArgAny(
+                                overlay, "getSystemInformation", "method_1839", "m_06346766"));
 
                 // Attempt 2: MC 1.21.11 (Intermediary) & MC 26.x (Unobfuscated) DebugScreenEntries
                 if (collected.isEmpty()) {
@@ -1315,7 +1531,8 @@ public final class BenchRuntime {
         if (collected.size() < 4 && mc != null) {
             try {
                 Field fpsStringField =
-                        findAccessibleField(mc.getClass(), "fpsString", "field_1730");
+                        findAccessibleField(
+                                mc.getClass(), "fpsString", "field_1730", "f_97146310");
                 if (fpsStringField != null) {
                     Object val = fpsStringField.get(mc);
                     if (val instanceof String && !((String) val).trim().isEmpty()) {
@@ -1385,6 +1602,22 @@ public final class BenchRuntime {
                 Object val = f.get(mc);
                 if (val != null) {
                     return val;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        Field ingameGuiField = findAccessibleField(mc.getClass(), "f_28235293");
+        if (ingameGuiField != null) {
+            try {
+                Object ingameGui = ingameGuiField.get(mc);
+                if (ingameGui != null) {
+                    Field dbgField = findAccessibleField(ingameGui.getClass(), "f_26183868");
+                    if (dbgField != null) {
+                        Object dbg = dbgField.get(ingameGui);
+                        if (dbg != null) {
+                            return dbg;
+                        }
+                    }
                 }
             } catch (Throwable ignored) {
             }

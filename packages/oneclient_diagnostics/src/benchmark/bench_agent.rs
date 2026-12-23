@@ -324,6 +324,7 @@ mod tests {
         assert!(entries.contains(&"oneclient/diag/mixin/DatapackLoadFailureIntermediaryMixin.class".to_string()));
         assert!(entries.contains(&"oneclient/diag/mixin/MinecraftBenchMixin.class".to_string()));
         assert!(entries.contains(&"oneclient/diag/mixin/MinecraftIntermediaryBenchMixin.class".to_string()));
+        assert!(entries.contains(&"oneclient/diag/mixin/MinecraftOrnithe189BenchMixin.class".to_string()));
         assert!(
             !entries.iter().any(|e| e.starts_with("net/minecraft/")),
             "compile-time stubs must never be packaged into the runtime JAR"
