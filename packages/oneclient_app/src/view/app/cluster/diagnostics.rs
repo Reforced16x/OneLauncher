@@ -174,7 +174,9 @@ impl Component for DiagnosticsModal {
                     Err(err) => Err(format!("{err:#}")),
                 };
                 if let Ok(ref pre) = res {
-                    if let Some(target_id) = pending_select_scenario_id.peek().clone() {
+                    let pending_target = pending_select_scenario_id.peek().clone();
+                    let current_idx = *selected_scenario_idx.peek();
+                    if let Some(target_id) = pending_target {
                         if let Some(pos) = pre
                             .available_scenarios
                             .iter()
@@ -183,7 +185,7 @@ impl Component for DiagnosticsModal {
                             selected_scenario_idx.set(pos + 1);
                         }
                         pending_select_scenario_id.set(None);
-                    } else if *selected_scenario_idx.peek() > pre.available_scenarios.len() {
+                    } else if current_idx > pre.available_scenarios.len() {
                         selected_scenario_idx.set(0);
                     }
                 }
