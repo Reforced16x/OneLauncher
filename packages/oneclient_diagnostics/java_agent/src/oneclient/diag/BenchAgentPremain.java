@@ -71,7 +71,7 @@ public final class BenchAgentPremain {
             boolean sparkStarted = false;
             if (mc != null && isSparkPresent(inst, mc)) {
                 sparkStarted =
-                        dispatchForgeServerCommands(mc, "spark profiler start --thread *");
+                        dispatchForgeSparkCommand(mc, "profiler start --thread *");
                 System.out.println(
                         "[OneClient-Diag] Premain dispatched Spark start (ok="
                                 + sparkStarted
@@ -134,7 +134,7 @@ public final class BenchAgentPremain {
 
             if (sparkStarted && mc != null) {
                 long logOffset = getLatestLogSize(mc);
-                dispatchForgeServerCommands(mc, "spark profiler stop");
+                dispatchForgeSparkCommand(mc, "profiler stop");
                 System.out.println(
                         "[OneClient-Diag] Premain capture complete; waiting up to 20s for Spark upload...");
                 long waitDeadline = System.currentTimeMillis() + 20_000L;
@@ -147,7 +147,7 @@ public final class BenchAgentPremain {
                     }
                     Thread.sleep(250L);
                 }
-                dispatchForgeServerCommands(mc, "spark profiler cancel");
+                dispatchForgeSparkCommand(mc, "profiler cancel");
             }
 
             System.out.println(
@@ -359,6 +359,57 @@ public final class BenchAgentPremain {
             }
         }
         return false;
+    }
+
+    /**
+     * Legacy Forge 1.8.9 Spark registers {@code /sparkc} on {@code ClientCommandHandler.instance}
+     * (even in singleplayer), while newer Forge/NeoForge builds register {@code /spark} on the
+     * integrated server. Try {@code ClientCommandHandler} first and fall back to the server.
+     */
+    private static boolean dispatchForgeSparkCommand(final Object mc, final String subcommand) {
+        if (mc == null || subcommand == null || subcommand.length() == 0) {
+            return false;
+        }
+        try {
+            ClassLoader cl = mc.getClass().getClassLoader();
+            Class<?> cchCls =
+                    Class.forName("net.minecraftforge.client.ClientCommandHandler", false, cl);
+            Field instField = findAccessibleField(cchCls, "instance");
+            final Object handler = instField != null ? instField.get(null) : null;
+            final Object player = readFieldValue(mc, "field_71439_g", "thePlayer");
+            final Method exec =
+                    (handler != null && player != null)
+                            ? findCommandMethod(
+                                    handler.getClass(), player, "func_71556_a", "executeCommand")
+                            : null;
+            if (handler != null && player != null && exec != null) {
+                final String clientCmd = "sparkc " + subcommand;
+                Runnable task =
+                        new Runnable() {
+                            @Override
+                            public void run() {
+                                try {
+                                    Object res =
+                                            exec.invoke(handler, new Object[] {player, clientCmd});
+                                    if (res instanceof Integer
+                                            && ((Integer) res).intValue() == 0) {
+                                        dispatchForgeServerCommands(mc, "spark " + subcommand);
+                                    }
+                                } catch (Throwable err) {
+                                    System.err.println(
+                                            "[OneClient-Diag] Premain client Spark command threw: "
+                                                    + err);
+                                    dispatchForgeServerCommands(mc, "spark " + subcommand);
+                                }
+                            }
+                        };
+                if (scheduleOnClientThread(mc, task)) {
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return dispatchForgeServerCommands(mc, "spark " + subcommand);
     }
 
     private static void lockForgeLegacyScene(Object mc) {
