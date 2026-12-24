@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 pub const BENCHMARK_AGENT_DIR_NAME: &str = ".oneclient_diag";
 pub const BENCHMARK_AGENT_JAR_NAME: &str = "oneclient-diag-benchmark.jar";
+pub const EMBEDDED_FORGE_189_SPARK_JAR_NAME: &str = "oneclient-diag-spark-forge-1.8.9.jar";
 pub const SPARK_JAVAAGENT_JAR_NAME: &str = "spark-premain-agent.jar";
 pub const BENCHMARK_AGENT_CONFIG_FILE: &str = "oneclient_diag_bench.json";
 pub const BENCHMARK_TELEMETRY_FILE: &str = "oneclient_diag_telemetry.json";
@@ -25,6 +26,37 @@ pub const BENCHMARK_TELEMETRY_FILE: &str = "oneclient_diag_telemetry.json";
 /// - Exits cleanly via `Minecraft.getInstance().stop()` once capture finishes
 pub const BENCHMARK_AGENT_JAR_BYTES: &[u8] =
     include_bytes!("../../assets/oneclient-diag-benchmark.jar");
+
+/// Embedded Spark mod for Forge 1.8.9 instances so automated Forge 1.8.9 benchmark passes
+/// (including cross-client shadow passes) capture Spark profiles even when the profile does
+/// not already ship Spark.
+pub const EMBEDDED_FORGE_189_SPARK_JAR_BYTES: &[u8] =
+    include_bytes!("../../assets/spark-1.10.127-legacy-forge-1.8.9.jar");
+
+#[must_use]
+pub fn is_forge_189_spark_compatible(mc_version: &str, loader: GameLoader) -> bool {
+    loader == GameLoader::Forge && mc_version.trim() == "1.8.9"
+}
+
+pub fn stage_embedded_forge_189_spark_mod(mods_dir: &Path) -> std::io::Result<PathBuf> {
+    fs::create_dir_all(mods_dir)?;
+    let out_path = mods_dir.join(EMBEDDED_FORGE_189_SPARK_JAR_NAME);
+    fs::write(&out_path, EMBEDDED_FORGE_189_SPARK_JAR_BYTES)?;
+    Ok(out_path)
+}
+
+pub fn cleanup_embedded_forge_189_spark_mod(mods_dir: &Path) {
+    let path = mods_dir.join(EMBEDDED_FORGE_189_SPARK_JAR_NAME);
+    if let Err(err) = fs::remove_file(&path)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(
+            path = %path.display(),
+            error = %err,
+            "failed to remove staged Forge 1.8.9 Spark jar"
+        );
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreparedBenchmarkAgent {
@@ -582,5 +614,29 @@ mod tests {
         });
         assert!(manifest_text.contains("Premain-Class: me.lucko.spark.lib.bytebuddy.agent.Installer"));
         assert!(manifest_text.contains("Can-Retransform-Classes: true"));
+    }
+
+    #[test]
+    fn stages_and_cleans_up_embedded_forge_189_spark_mod_with_valid_agent_installer() {
+        assert!(is_forge_189_spark_compatible("1.8.9", GameLoader::Forge));
+        assert!(!is_forge_189_spark_compatible("1.8.9", GameLoader::Fabric));
+        assert!(!is_forge_189_spark_compatible("1.20.1", GameLoader::Forge));
+
+        let scratch = Scratch::new("embedded_forge_spark");
+        let mods_dir = scratch.path().join("mods");
+        let staged = stage_embedded_forge_189_spark_mod(&mods_dir).expect("stage forge spark");
+        assert!(staged.is_file());
+        assert_eq!(
+            staged.file_name().and_then(|n| n.to_str()),
+            Some(EMBEDDED_FORGE_189_SPARK_JAR_NAME)
+        );
+
+        let agent_dir = scratch.path().join(BENCHMARK_AGENT_DIR_NAME);
+        let premain_jar =
+            prepare_spark_javaagent_from_jar(&staged, &agent_dir).expect("extract installer");
+        assert!(premain_jar.is_file());
+
+        cleanup_embedded_forge_189_spark_mod(&mods_dir);
+        assert!(!staged.exists());
     }
 }

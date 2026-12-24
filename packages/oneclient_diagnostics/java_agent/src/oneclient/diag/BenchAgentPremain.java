@@ -68,6 +68,19 @@ public final class BenchAgentPremain {
                 Thread.sleep(cfg.warmupSecs * 1000L);
             }
 
+            boolean sparkStarted = false;
+            if (mc != null && isSparkPresent(inst, mc)) {
+                sparkStarted =
+                        dispatchForgeServerCommands(mc, "spark profiler start --thread *");
+                System.out.println(
+                        "[OneClient-Diag] Premain dispatched Spark start (ok="
+                                + sparkStarted
+                                + ")");
+                if (sparkStarted) {
+                    Thread.sleep(250L);
+                }
+            }
+
             long durationMs = Math.max(1L, cfg.durationSecs) * 1000L;
             long endMs = System.currentTimeMillis() + durationMs;
             long peakHeapBytes = 0L;
@@ -118,6 +131,25 @@ public final class BenchAgentPremain {
             Double avgFps = fpsCount > 0L ? Double.valueOf(fpsSum / fpsCount) : null;
             Double msptAvg = msptCount > 0L ? Double.valueOf(msptSum / msptCount) : null;
             writeFallbackTelemetry(cfg, mc, peakHeapBytes, maxGcDeltaMs, avgFps, msptAvg);
+
+            if (sparkStarted && mc != null) {
+                long logOffset = getLatestLogSize(mc);
+                dispatchForgeServerCommands(mc, "spark profiler stop");
+                System.out.println(
+                        "[OneClient-Diag] Premain capture complete; waiting up to 20s for Spark upload...");
+                long waitDeadline = System.currentTimeMillis() + 20_000L;
+                while (System.currentTimeMillis() < waitDeadline) {
+                    if (hasNewSparkUploadUrl(mc, logOffset)) {
+                        System.out.println(
+                                "[OneClient-Diag] Premain detected Spark upload URL; stopping after 500ms settle window...");
+                        Thread.sleep(500L);
+                        break;
+                    }
+                    Thread.sleep(250L);
+                }
+                dispatchForgeServerCommands(mc, "spark profiler cancel");
+            }
+
             System.out.println(
                     "[OneClient-Diag] Premain monitor finishing pass="
                             + cfg.passId
@@ -305,22 +337,61 @@ public final class BenchAgentPremain {
         return false;
     }
 
+    private static boolean isSparkPresent(Instrumentation inst, Object mc) {
+        try {
+            ClassLoader cl = mc != null ? mc.getClass().getClassLoader() : null;
+            if (cl != null
+                    && cl.getResource("me/lucko/spark/common/SparkPlatform.class") != null) {
+                return true;
+            }
+        } catch (Throwable ignored) {
+        }
+        if (inst != null) {
+            try {
+                Class<?>[] loaded = inst.getAllLoadedClasses();
+                for (int i = 0; i < loaded.length; i++) {
+                    Class<?> c = loaded[i];
+                    if (c != null && "me.lucko.spark.common.SparkPlatform".equals(c.getName())) {
+                        return true;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return false;
+    }
+
     private static void lockForgeLegacyScene(Object mc) {
+        dispatchForgeServerCommands(
+                mc,
+                "gamemode creative @a",
+                "gamerule doDaylightCycle false",
+                "time set 6000",
+                "weather clear 6000",
+                "tp @a 0.5 200 0.5 0 15");
+    }
+
+    private static boolean dispatchForgeServerCommands(Object mc, final String... commands) {
+        if (mc == null || commands == null || commands.length == 0) {
+            return false;
+        }
         final Object server = resolveForgeIntegratedServer(mc);
         if (server == null) {
-            return;
+            if (commands[0] != null && commands[0].startsWith("spark ")) {
+                System.err.println(
+                        "[OneClient-Diag] Premain Spark command failed: integrated server is null");
+            }
+            return false;
         }
-        final String[] commands = {
-            "gamemode creative @a",
-            "gamerule doDaylightCycle false",
-            "time set 6000",
-            "weather clear 6000",
-            "tp @a 0.5 200 0.5 0 15"
-        };
         final Method sched =
                 findRunnableOneArgMethod(server.getClass(), "func_152344_a", "addScheduledTask");
         if (sched == null) {
-            return;
+            if (commands[0] != null && commands[0].startsWith("spark ")) {
+                System.err.println(
+                        "[OneClient-Diag] Premain Spark command failed: addScheduledTask not found on "
+                                + server.getClass().getName());
+            }
+            return false;
         }
         Runnable task =
                 new Runnable() {
@@ -340,6 +411,10 @@ public final class BenchAgentPremain {
                                                 server, "field_71321_q", "commandManager");
                             }
                             if (cmdMgr == null) {
+                                if (commands[0] != null && commands[0].startsWith("spark ")) {
+                                    System.err.println(
+                                            "[OneClient-Diag] Premain Spark command failed: command manager is null");
+                                }
                                 return;
                             }
                             Method exec =
@@ -349,19 +424,102 @@ public final class BenchAgentPremain {
                                             "func_71556_a",
                                             "executeCommand");
                             if (exec == null) {
+                                if (commands[0] != null && commands[0].startsWith("spark ")) {
+                                    System.err.println(
+                                            "[OneClient-Diag] Premain Spark command failed: executeCommand not found on "
+                                                    + cmdMgr.getClass().getName());
+                                }
                                 return;
                             }
                             for (int i = 0; i < commands.length; i++) {
-                                exec.invoke(cmdMgr, new Object[] {server, commands[i]});
+                                Object res = exec.invoke(cmdMgr, new Object[] {server, commands[i]});
+                                if (commands[i] != null
+                                        && commands[i].startsWith("spark ")
+                                        && res instanceof Integer
+                                        && ((Integer) res).intValue() == 0) {
+                                    System.err.println(
+                                            "[OneClient-Diag] Premain Spark command returned 0 matches: "
+                                                    + commands[i]);
+                                }
                             }
-                        } catch (Throwable ignored) {
+                        } catch (Throwable err) {
+                            if (commands[0] != null && commands[0].startsWith("spark ")) {
+                                System.err.println(
+                                        "[OneClient-Diag] Premain Spark command threw: " + err);
+                            }
                         }
                     }
                 };
         try {
             sched.invoke(server, new Object[] {task});
+            return true;
+        } catch (Throwable err) {
+            if (commands[0] != null && commands[0].startsWith("spark ")) {
+                System.err.println(
+                        "[OneClient-Diag] Premain Spark command schedule failed: " + err);
+            }
+            return false;
+        }
+    }
+
+    private static Path resolveLatestLogPath(Object mc) {
+        File baseDir = mc != null ? resolveGameDir(mc) : new File(".");
+        Path primary = baseDir.toPath().resolve("logs").resolve("latest.log");
+        if (Files.isRegularFile(primary)) {
+            return primary;
+        }
+        return Paths.get("logs", "latest.log");
+    }
+
+    private static long getLatestLogSize(Object mc) {
+        try {
+            Path logPath = resolveLatestLogPath(mc);
+            if (Files.isRegularFile(logPath)) {
+                return Files.size(logPath);
+            }
         } catch (Throwable ignored) {
         }
+        return 0L;
+    }
+
+    private static boolean hasNewSparkUploadUrl(Object mc, long offset) {
+        try {
+            Path logPath = resolveLatestLogPath(mc);
+            if (!Files.isRegularFile(logPath)) {
+                return false;
+            }
+            long len = Files.size(logPath);
+            if (len <= 0L) {
+                return false;
+            }
+            long start = (offset >= 0L && offset <= len) ? offset : Math.max(0L, len - 65_536L);
+            int toRead = (int) Math.min(262_144L, len - start);
+            if (toRead <= 0) {
+                return false;
+            }
+            byte[] buf = new byte[toRead];
+            RandomAccessFile raf = new RandomAccessFile(logPath.toFile(), "r");
+            try {
+                raf.seek(start);
+                raf.readFully(buf);
+            } finally {
+                raf.close();
+            }
+            String chunk = new String(buf, StandardCharsets.UTF_8);
+            int pos = chunk.indexOf("https://spark.lucko.me/");
+            while (pos >= 0) {
+                int after = pos + "https://spark.lucko.me/".length();
+                if (after < chunk.length()) {
+                    char next = chunk.charAt(after);
+                    if (!Character.isWhitespace(next)) {
+                        return true;
+                    }
+                }
+                pos = chunk.indexOf("https://spark.lucko.me/", pos + 1);
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
     }
 
     private static Object resolveForgeIntegratedServer(Object mc) {

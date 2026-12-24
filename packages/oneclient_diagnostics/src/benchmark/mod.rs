@@ -16,11 +16,13 @@ use crate::env_audit::HardwareProfile;
 
 pub use bench_agent::{
     BENCHMARK_AGENT_CONFIG_FILE, BENCHMARK_AGENT_DIR_NAME, BENCHMARK_AGENT_JAR_BYTES,
-    BENCHMARK_AGENT_JAR_NAME, BENCHMARK_TELEMETRY_FILE, PreparedBenchmarkAgent,
-    RecordedPassTelemetry, SPARK_JAVAAGENT_JAR_NAME, cleanup_benchmark_agent,
-    inspect_embedded_agent_entries, prepare_pass_benchmark_agent,
+    BENCHMARK_AGENT_JAR_NAME, BENCHMARK_TELEMETRY_FILE, EMBEDDED_FORGE_189_SPARK_JAR_BYTES,
+    EMBEDDED_FORGE_189_SPARK_JAR_NAME, PreparedBenchmarkAgent, RecordedPassTelemetry,
+    SPARK_JAVAAGENT_JAR_NAME, cleanup_benchmark_agent, cleanup_embedded_forge_189_spark_mod,
+    inspect_embedded_agent_entries, is_forge_189_spark_compatible, prepare_pass_benchmark_agent,
     prepare_pass_benchmark_agent_full, prepare_pass_benchmark_agent_with_spark,
     prepare_recording_benchmark_agent, prepare_spark_javaagent_from_jar, read_pass_telemetry,
+    stage_embedded_forge_189_spark_mod,
 };
 pub use categories::{
     ModCategory, ModEntry, classify_mod, conflicts_with_vulkanmod, discover_mods_in_dir,

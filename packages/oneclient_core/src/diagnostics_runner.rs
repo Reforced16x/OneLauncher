@@ -21,14 +21,15 @@ use oneclient_diagnostics::{
     LauncherSource, ModEntry, PayloadFormat, PublishOutcome, RamAllocationStatus,
     SparkTelemetrySummary, VulkanToggleMechanism, WorldInjectionSource,
     apply_fabric_dependency_overrides, build_benchmark_plan, classify_mod, cleanup_benchmark_agent,
-    cleanup_legacy_autojoin, copy_to_clipboard, discover_diagnostic_scenarios,
-    discover_mods_in_dir, force_remove_injected_world_dir, import_staged_recording,
-    inject_benchmark_world_with_versions_dir, inspect_mod_jars_parallel, is_benchmark_pinned_mod,
-    is_vulkanmod_entry, prepare_legacy_autojoin, prepare_pass_benchmark_agent_full,
-    prepare_recording_benchmark_agent, read_pass_telemetry, redact_sensitive_paths,
-    refresh_environment_audit_opt_in, resolve_auto_load_route, resolve_graphics_api_plan,
-    resolve_world_version_spec, run_environment_audit_opt_in, sanitize_profile_jvm_args,
-    scan_standard_launchers, scenarios_root_dir, scrape_instance_dir, upload_to_mclogs,
+    cleanup_embedded_forge_189_spark_mod, cleanup_legacy_autojoin, copy_to_clipboard,
+    discover_diagnostic_scenarios, discover_mods_in_dir, force_remove_injected_world_dir,
+    import_staged_recording, inject_benchmark_world_with_versions_dir, inspect_mod_jars_parallel,
+    is_benchmark_pinned_mod, is_forge_189_spark_compatible, is_vulkanmod_entry,
+    prepare_legacy_autojoin, prepare_pass_benchmark_agent_full, prepare_recording_benchmark_agent,
+    read_pass_telemetry, redact_sensitive_paths, refresh_environment_audit_opt_in,
+    resolve_auto_load_route, resolve_graphics_api_plan, resolve_world_version_spec,
+    run_environment_audit_opt_in, sanitize_profile_jvm_args, scan_standard_launchers,
+    scenarios_root_dir, scrape_instance_dir, stage_embedded_forge_189_spark_mod, upload_to_mclogs,
 };
 use oneclient_events::Signal;
 use serde::{Deserialize, Serialize};
@@ -1313,7 +1314,36 @@ pub async fn run_cluster_diagnostics(
                 .flatten()
         };
 
-        let pass_spark_jar = cluster_spark_jar.clone().filter(|p| p.is_file());
+        let mut pass_spark_jar = cluster_spark_jar.clone().filter(|p| p.is_file());
+        let mut injected_forge_spark = false;
+        if pass_spark_jar.is_none()
+            && is_forge_189_spark_compatible(&cluster.mc_version, cluster.mc_loader)
+        {
+            let md = mods_dir.clone();
+            match tokio::task::spawn_blocking(move || stage_embedded_forge_189_spark_mod(&md)).await
+            {
+                Ok(Ok(path)) => {
+                    pass_spark_jar = Some(path);
+                    injected_forge_spark = true;
+                }
+                Ok(Err(err)) => {
+                    tracing::warn!(
+                        cluster_id,
+                        pass = %pass.id,
+                        error = %err,
+                        "could not stage embedded Forge 1.8.9 Spark jar"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        cluster_id,
+                        pass = %pass.id,
+                        error = %err,
+                        "Forge 1.8.9 Spark staging task panicked"
+                    );
+                }
+            }
+        }
         let pass_recording_path = effective_recording_path.clone();
         let agent_prep = {
             let gd = game_dir.clone();
@@ -1382,6 +1412,9 @@ pub async fn run_cluster_diagnostics(
                 if let Some(ref hook) = legacy_hook {
                     cleanup_legacy_autojoin(hook);
                 }
+                if injected_forge_spark {
+                    cleanup_embedded_forge_189_spark_mod(&mods_dir);
+                }
                 kill_cluster_game(&state, cluster_id).await;
                 cancelled = true;
                 if let Some(entry) = progress.pass_statuses.get_mut(idx) {
@@ -1393,6 +1426,9 @@ pub async fn run_cluster_diagnostics(
             Some(Err(err)) => {
                 if let Some(ref hook) = legacy_hook {
                     cleanup_legacy_autojoin(hook);
+                }
+                if injected_forge_spark {
+                    cleanup_embedded_forge_189_spark_mod(&mods_dir);
                 }
                 let elapsed_secs = pass_start.elapsed().as_secs();
                 let err_note = format!("Launch failed on {}: {err:#}", pass.label);
@@ -1457,6 +1493,9 @@ pub async fn run_cluster_diagnostics(
 
         if let Some(ref hook) = legacy_hook {
             cleanup_legacy_autojoin(hook);
+        }
+        if injected_forge_spark {
+            cleanup_embedded_forge_189_spark_mod(&mods_dir);
         }
 
         let timed_out_secs = match wait_outcome {
@@ -2014,7 +2053,7 @@ async fn run_external_shadow_pass_inner(
     })
     .await;
 
-    let shadow_spark_jar = match mount_res {
+    let mut shadow_spark_jar = match mount_res {
         Err(()) => return ExternalShadowOutcome::Cancelled,
         Ok(Err(err)) => {
             return ExternalShadowOutcome::Finished(
@@ -2048,6 +2087,31 @@ async fn run_external_shadow_pass_inner(
         }
         Ok(Ok(Ok(spark_opt))) => spark_opt,
     };
+
+    if shadow_spark_jar.is_none()
+        && is_forge_189_spark_compatible(&target.mc_version, target.loader)
+    {
+        let md = shadow_mods_dir.clone();
+        match tokio::task::spawn_blocking(move || stage_embedded_forge_189_spark_mod(&md)).await {
+            Ok(Ok(path)) => {
+                shadow_spark_jar = Some(path);
+            }
+            Ok(Err(err)) => {
+                tracing::warn!(
+                    shadow_id = shadow_cluster.id,
+                    error = %err,
+                    "could not stage embedded Forge 1.8.9 Spark jar into shadow profile"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    shadow_id = shadow_cluster.id,
+                    error = %err,
+                    "Forge 1.8.9 shadow Spark staging task panicked"
+                );
+            }
+        }
+    }
 
     let world_failure = |reason: String| {
         ExternalShadowOutcome::Finished(
@@ -3875,6 +3939,7 @@ fn restore_filesystem_state_sync(
     restore_options_txt_sync(game_dir, original_options_txt, options_txt_existed);
     restore_cwb_config(cwb_backups);
     restore_spark_config(game_dir, spark_backup, spark_existed);
+    cleanup_embedded_forge_189_spark_mod(&game_dir.join("mods"));
     cleanup_benchmark_agent(game_dir);
     if let Err(err) = force_remove_injected_world_dir(game_dir) {
         tracing::warn!(
