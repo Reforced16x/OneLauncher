@@ -1,3 +1,4 @@
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -58,10 +59,21 @@ pub struct DiagnosticRecording {
     pub world_folder: String,
     #[serde(default)]
     pub mc_version: String,
+    /// Relative folder inside `<game_dir>/` holding the world snapshot taken at `/diag rec`.
+    /// Consumed and cleared during `import_staged_recording`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_world_dir: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_day_time: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_weather: Option<String>,
+    /// Chunks `[cx, cz]` where `attack`/`use` occurred during recording (cleared during import).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modified_chunks: Vec<[i32; 2]>,
+    /// Brand-new chunks `[cx, cz]` that were also modified during recording; force-generated
+    /// cleanly from the seed during warmup so replay starts with untouched terrain.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pregen_chunks: Vec<[i32; 2]>,
     #[serde(default)]
     pub ticks: Vec<DiagnosticRecordingTick>,
 }
@@ -297,7 +309,15 @@ pub fn import_staged_recording(
     }
 
     let source_world = game_dir.join("saves").join(&world_folder);
-    if !source_world.join("level.dat").is_file() {
+    let initial_snapshot_path = recording
+        .initial_world_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|rel| game_dir.join(rel))
+        .filter(|p| p.join("level.dat").is_file());
+
+    if initial_snapshot_path.is_none() && !source_world.join("level.dat").is_file() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             format!(
@@ -330,7 +350,28 @@ pub fn import_staged_recording(
         let _ = fs::remove_dir_all(&scenario_dir);
     }
     let world_dir = scenario_dir.join(SCENARIO_WORLD_DIR_NAME);
-    copy_world_dir_filtered(&source_world, &world_dir)?;
+    if let Some(ref initial_dir) = initial_snapshot_path {
+        copy_world_dir_filtered(initial_dir, &world_dir)?;
+        if source_world.is_dir() {
+            let modified_set: HashSet<(i32, i32)> = recording
+                .modified_chunks
+                .iter()
+                .map(|c| (c[0], c[1]))
+                .collect();
+            let mut pregen_set = BTreeSet::new();
+            let _ = merge_new_untouched_mca_chunks(
+                &source_world,
+                &world_dir,
+                &modified_set,
+                &mut pregen_set,
+            );
+            recording.pregen_chunks = pregen_set.into_iter().map(|(x, z)| [x, z]).collect();
+        }
+    } else {
+        copy_world_dir_filtered(&source_world, &world_dir)?;
+    }
+    recording.initial_world_dir = None;
+    recording.modified_chunks.clear();
 
     let recording_path = scenario_dir.join(SCENARIO_RECORDING_FILE);
     fs::write(&recording_path, serde_json::to_vec_pretty(&recording)?)?;
@@ -357,6 +398,9 @@ pub fn import_staged_recording(
     )?;
 
     let _ = fs::remove_file(&staging_path);
+    if let Some(initial_dir) = initial_snapshot_path {
+        let _ = fs::remove_dir_all(initial_dir);
+    }
 
     Ok(Some(DiagnosticScenario {
         id: scenario_id,
@@ -413,6 +457,179 @@ fn copy_world_dir_filtered(src: &Path, dst: &Path) -> io::Result<()> {
     Ok(())
 }
 
+const ANVIL_SECTOR_BYTES: usize = 4096;
+const ANVIL_HEADER_BYTES: usize = 8192;
+
+/// Walks all `.mca` region files in `end_world` (`region/`, `entities/`, `poi/`, etc.) and
+/// copies only chunks that did NOT exist in `initial_world` AND were NOT in `modified_chunks`.
+/// Any brand-new chunk that *was* in `modified_chunks` is recorded in `pregen_out` so replay
+/// can cleanly pre-generate it from the world seed during warmup.
+fn merge_new_untouched_mca_chunks(
+    end_world: &Path,
+    initial_world: &Path,
+    modified_chunks: &HashSet<(i32, i32)>,
+    pregen_out: &mut BTreeSet<(i32, i32)>,
+) -> io::Result<()> {
+    merge_mca_dir_recursive(end_world, end_world, initial_world, modified_chunks, pregen_out)
+}
+
+fn merge_mca_dir_recursive(
+    root: &Path,
+    current: &Path,
+    dst_root: &Path,
+    modified_chunks: &HashSet<(i32, i32)>,
+    pregen_out: &mut BTreeSet<(i32, i32)>,
+) -> io::Result<()> {
+    for entry in fs::read_dir(current)? {
+        let entry = entry?;
+        let path = entry.path();
+        let ft = entry.file_type()?;
+        if ft.is_dir() {
+            merge_mca_dir_recursive(root, &path, dst_root, modified_chunks, pregen_out)?;
+            continue;
+        }
+        if !ft.is_file() {
+            continue;
+        }
+        let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some((rx, rz)) = parse_mca_region_coords(file_name) else {
+            continue;
+        };
+        let Ok(rel) = path.strip_prefix(root) else {
+            continue;
+        };
+        let dst_path = dst_root.join(rel);
+        let is_terrain_region = rel
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            == Some("region");
+        let _ = merge_single_mca_file(
+            &path,
+            &dst_path,
+            rx,
+            rz,
+            is_terrain_region,
+            modified_chunks,
+            pregen_out,
+        );
+    }
+    Ok(())
+}
+
+fn parse_mca_region_coords(file_name: &str) -> Option<(i32, i32)> {
+    let stripped = file_name.strip_prefix("r.")?.strip_suffix(".mca")?;
+    let (x_str, z_str) = stripped.split_once('.')?;
+    let rx = x_str.parse::<i32>().ok()?;
+    let rz = z_str.parse::<i32>().ok()?;
+    Some((rx, rz))
+}
+
+fn merge_single_mca_file(
+    src_path: &Path,
+    dst_path: &Path,
+    rx: i32,
+    rz: i32,
+    record_pregen: bool,
+    modified_chunks: &HashSet<(i32, i32)>,
+    pregen_out: &mut BTreeSet<(i32, i32)>,
+) -> io::Result<()> {
+    let src_bytes = fs::read(src_path)?;
+    if src_bytes.len() < ANVIL_HEADER_BYTES {
+        return Ok(());
+    }
+
+    let mut dst_bytes = if dst_path.is_file() {
+        let existing = fs::read(dst_path)?;
+        if existing.len() < ANVIL_HEADER_BYTES {
+            vec![0u8; ANVIL_HEADER_BYTES]
+        } else {
+            existing
+        }
+    } else {
+        vec![0u8; ANVIL_HEADER_BYTES]
+    };
+
+    let rem = dst_bytes.len() % ANVIL_SECTOR_BYTES;
+    if rem != 0 {
+        dst_bytes.resize(dst_bytes.len() + (ANVIL_SECTOR_BYTES - rem), 0);
+    }
+
+    let mut changed = false;
+    for idx in 0..1024usize {
+        let loc_off = idx * 4;
+        let dst_loc = u32::from_be_bytes([
+            dst_bytes[loc_off],
+            dst_bytes[loc_off + 1],
+            dst_bytes[loc_off + 2],
+            dst_bytes[loc_off + 3],
+        ]);
+        // Always keep chunks that already existed in the initial snapshot.
+        if dst_loc != 0 {
+            continue;
+        }
+
+        let src_loc = u32::from_be_bytes([
+            src_bytes[loc_off],
+            src_bytes[loc_off + 1],
+            src_bytes[loc_off + 2],
+            src_bytes[loc_off + 3],
+        ]);
+        if src_loc == 0 {
+            continue;
+        }
+
+        let local_x = i32::try_from(idx % 32).unwrap_or(0);
+        let local_z = i32::try_from(idx / 32).unwrap_or(0);
+        let cx = rx.saturating_mul(32).saturating_add(local_x);
+        let cz = rz.saturating_mul(32).saturating_add(local_z);
+        if modified_chunks.contains(&(cx, cz)) {
+            if record_pregen {
+                pregen_out.insert((cx, cz));
+            }
+            continue;
+        }
+
+        let src_sector_offset = (src_loc >> 8) as usize;
+        let src_sector_count = (src_loc & 0xFF) as usize;
+        if src_sector_offset < 2 || src_sector_count == 0 {
+            continue;
+        }
+        let byte_start = src_sector_offset.saturating_mul(ANVIL_SECTOR_BYTES);
+        let byte_len = src_sector_count.saturating_mul(ANVIL_SECTOR_BYTES);
+        let Some(chunk_slice) = src_bytes.get(byte_start..byte_start.saturating_add(byte_len)) else {
+            continue;
+        };
+
+        let new_sector_offset = dst_bytes.len() / ANVIL_SECTOR_BYTES;
+        if new_sector_offset > 0x00FF_FFFF {
+            continue;
+        }
+        let Ok(new_loc_offset) = u32::try_from(new_sector_offset) else {
+            continue;
+        };
+        let Ok(new_loc_count) = u32::try_from(src_sector_count) else {
+            continue;
+        };
+        let new_loc = (new_loc_offset << 8) | (new_loc_count & 0xFF);
+        dst_bytes.extend_from_slice(chunk_slice);
+        dst_bytes[loc_off..loc_off + 4].copy_from_slice(&new_loc.to_be_bytes());
+        let ts_off = ANVIL_SECTOR_BYTES + loc_off;
+        dst_bytes[ts_off..ts_off + 4].copy_from_slice(&src_bytes[ts_off..ts_off + 4]);
+        changed = true;
+    }
+
+    if changed {
+        if let Some(parent) = dst_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(dst_path, dst_bytes)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -461,8 +678,11 @@ mod tests {
             name: "Village Sprint".to_string(),
             world_folder: "My Test World".to_string(),
             mc_version: String::new(),
+            initial_world_dir: None,
             start_day_time: Some(6000),
             start_weather: Some("clear".to_string()),
+            modified_chunks: Vec::new(),
+            pregen_chunks: Vec::new(),
             ticks: (0..45)
                 .map(|t| DiagnosticRecordingTick {
                     tick: t,
@@ -545,5 +765,113 @@ mod tests {
         assert_eq!(all[0].display_label(), "[Preset] Default Flyover (15s · MC 26.3)");
         assert_eq!(all[1].id, "user_new");
         assert_eq!(all[2].id, "user_old");
+    }
+
+    fn build_fake_mca(chunks: &[(usize, usize, u8, u32)]) -> Vec<u8> {
+        let mut buf = vec![0u8; ANVIL_HEADER_BYTES];
+        for &(lx, lz, fill, ts) in chunks {
+            let idx = (lx & 31) + (lz & 31) * 32;
+            let sector_offset = u32::try_from(buf.len() / ANVIL_SECTOR_BYTES).unwrap();
+            let loc = (sector_offset << 8) | 1;
+            buf[idx * 4..idx * 4 + 4].copy_from_slice(&loc.to_be_bytes());
+            let ts_off = ANVIL_SECTOR_BYTES + idx * 4;
+            buf[ts_off..ts_off + 4].copy_from_slice(&ts.to_be_bytes());
+            buf.extend(std::iter::repeat_n(fill, ANVIL_SECTOR_BYTES));
+        }
+        buf
+    }
+
+    fn read_mca_chunk_fill(mca: &[u8], lx: usize, lz: usize) -> Option<u8> {
+        let idx = (lx & 31) + (lz & 31) * 32;
+        let loc = u32::from_be_bytes([
+            mca[idx * 4],
+            mca[idx * 4 + 1],
+            mca[idx * 4 + 2],
+            mca[idx * 4 + 3],
+        ]);
+        if loc == 0 {
+            return None;
+        }
+        let sector = (loc >> 8) as usize;
+        mca.get(sector * ANVIL_SECTOR_BYTES).copied()
+    }
+
+    #[test]
+    fn imports_initial_snapshot_merges_untouched_new_chunks_and_flags_modified_new_chunks() {
+        let scratch = Scratch::new("initial_merge");
+        let game_dir = scratch.path().join("game");
+        let initial_dir = game_dir.join("oneclient_diag_initial_world");
+        let end_dir = game_dir.join("saves").join("Survival Bench");
+
+        fs::create_dir_all(initial_dir.join("region")).unwrap();
+        fs::create_dir_all(end_dir.join("region")).unwrap();
+
+        fs::write(initial_dir.join("level.dat"), b"initial-level-dat").unwrap();
+        fs::write(end_dir.join("level.dat"), b"end-level-dat").unwrap();
+
+        // Chunk (0,0) existed at /diag rec (fill 0x11) and was edited during recording (0x99).
+        // Chunk (1,0) is brand-new & untouched (0x22) -> MUST be merged into scenario.
+        // Chunk (2,0) is brand-new & modified (0x33) -> MUST NOT be merged, MUST go to pregen_chunks.
+        fs::write(
+            initial_dir.join("region").join("r.0.0.mca"),
+            build_fake_mca(&[(0, 0, 0x11, 100)]),
+        )
+        .unwrap();
+        fs::write(
+            end_dir.join("region").join("r.0.0.mca"),
+            build_fake_mca(&[(0, 0, 0x99, 200), (1, 0, 0x22, 201), (2, 0, 0x33, 202)]),
+        )
+        .unwrap();
+
+        let staged = DiagnosticRecording {
+            version: 1,
+            name: "Mining Run".to_string(),
+            world_folder: "Survival Bench".to_string(),
+            mc_version: "26.3".to_string(),
+            initial_world_dir: Some("oneclient_diag_initial_world".to_string()),
+            start_day_time: Some(1000),
+            start_weather: Some("clear".to_string()),
+            modified_chunks: vec![[0, 0], [2, 0]],
+            pregen_chunks: Vec::new(),
+            ticks: vec![DiagnosticRecordingTick {
+                tick: 0,
+                x: 0.0,
+                y: 64.0,
+                z: 0.0,
+                yaw: 0.0,
+                pitch: 0.0,
+                perspective: 0,
+                flags: 0,
+                hotbar: 0,
+                keys: vec!["key.attack".to_string()],
+            }],
+        };
+        fs::write(
+            game_dir.join(BENCHMARK_RECORDING_STAGING_FILE),
+            serde_json::to_vec(&staged).unwrap(),
+        )
+        .unwrap();
+
+        let dest_root = scratch.path().join("scenarios");
+        let imported = import_staged_recording(&game_dir, "26.3", &dest_root)
+            .expect("import succeeds")
+            .expect("scenario returned");
+
+        assert_eq!(
+            fs::read(imported.world_dir.join("level.dat")).unwrap(),
+            b"initial-level-dat"
+        );
+        assert!(!initial_dir.exists(), "initial staging dir should be cleaned up");
+
+        let merged_mca = fs::read(imported.world_dir.join("region").join("r.0.0.mca")).unwrap();
+        assert_eq!(read_mca_chunk_fill(&merged_mca, 0, 0), Some(0x11));
+        assert_eq!(read_mca_chunk_fill(&merged_mca, 1, 0), Some(0x22));
+        assert_eq!(read_mca_chunk_fill(&merged_mca, 2, 0), None);
+
+        let saved_rec: DiagnosticRecording =
+            serde_json::from_slice(&fs::read(&imported.recording_path).unwrap()).unwrap();
+        assert!(saved_rec.initial_world_dir.is_none());
+        assert!(saved_rec.modified_chunks.is_empty());
+        assert_eq!(saved_rec.pregen_chunks, vec![[2, 0]]);
     }
 }

@@ -14,20 +14,25 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.stream.Stream;
 
 /**
  * Namespace-agnostic in-game benchmark runtime supporting both Mojang unobfuscated builds
@@ -166,23 +171,30 @@ public final class BenchRuntime {
         }
     }
 
+    private static final String INITIAL_WORLD_SNAPSHOT_DIR = "oneclient_diag_initial_world";
+
     private static volatile Object lastMcRef;
     private static boolean recordingActive;
     private static String recordingName = "";
     private static String recordingWorldFolder = "";
     private static long recordingStartDayTime = -1L;
     private static String recordingStartWeather = "clear";
+    private static volatile boolean initialSnapshotReady;
     private static final List<TickFrame> recordedTicks = new ArrayList<>();
     private static final List<String> pendingHeadPressedKeys = new ArrayList<>();
+    private static final Map<String, Integer> lastRecordedClickCounts = new HashMap<>();
+    private static final Set<Long> recordedModifiedChunks = new LinkedHashSet<>();
     private static boolean wasInWorldDuringRecord;
     private static float lastRecordedAttackAnim;
     private static final List<TickFrame> replayTicks = new ArrayList<>();
+    private static final List<int[]> replayPregenChunks = new ArrayList<>();
     private static long replayStartDayTime = -1L;
     private static String replayStartWeather = "clear";
     private static int replayTickIndex;
     private static TickFrame replayPrevFrame;
     private static TickFrame replayCurrFrame;
     private static final Set<String> replayActiveKeys = new LinkedHashSet<>();
+    private static boolean screenCloseErrorLogged;
 
     // Cached reflection handles for player/options pose & actions.
     private static volatile Class<?> cachedPlayerClass;
@@ -806,8 +818,7 @@ public final class BenchRuntime {
                     }
                     cachedDirectScreenField =
                             findAccessibleField(cls, "screen", "field_1755", "f_70816363");
-                    cachedDirectSetScreenMethod =
-                            findOneArgMethod(cls, "setScreen", "method_1507", "m_52715402");
+                    cachedDirectSetScreenMethod = findSetScreenMethod(cls);
                     cachedGameDirField =
                             findAccessibleField(cls, "gameDirectory", "field_1697", "f_25803373");
                     cachedGetServerMethod =
@@ -1017,6 +1028,9 @@ public final class BenchRuntime {
         replayCurrFrame = null;
         replayActiveKeys.clear();
         if (isReplayMode() && mc != null) {
+            if (!replayPregenChunks.isEmpty()) {
+                dispatchServerCommand(mc, "forceload remove all");
+            }
             if (replayStartDayTime >= 0L) {
                 dispatchServerCommand(mc, "time set " + replayStartDayTime);
             }
@@ -1586,6 +1600,13 @@ public final class BenchRuntime {
                         ? replayStartWeather
                         : "clear";
         dispatchServerCommand(mc, "weather " + weather + " 1000000");
+        if (!replayPregenChunks.isEmpty()) {
+            for (int[] chunk : replayPregenChunks) {
+                int bx = chunk[0] * 16;
+                int bz = chunk[1] * 16;
+                dispatchServerCommand(mc, "forceload add " + bx + " " + bz);
+            }
+        }
         if (!replayTicks.isEmpty()) {
             TickFrame t0 = replayTicks.get(0);
             dispatchServerCommand(
@@ -2900,23 +2921,31 @@ public final class BenchRuntime {
             }
             recordedTicks.clear();
             pendingHeadPressedKeys.clear();
+            lastRecordedClickCounts.clear();
+            recordedModifiedChunks.clear();
             lastRecordedAttackAnim = 0.0f;
             recordingWorldFolder = folder.trim();
             recordingName = !arg.isEmpty() ? arg : recordingWorldFolder;
             recordingStartDayTime = readLevelDayTime(mc);
             recordingStartWeather = readLevelWeather(mc);
+            initialSnapshotReady = snapshotInitialWorldForRecording(mc, recordingWorldFolder);
             recordingActive = true;
             sendLocalChatMessage(
                     mc,
                     "[OneClient-Diag] Recording started for '"
                             + recordingName
-                            + "'. Move around, attack/mine, switch F5/slots, zoom, open GUIs, etc. Run /diag save or exit the world to save.");
+                            + (initialSnapshotReady
+                                    ? "' (initial world snapshot saved)."
+                                    : "' (warning: initial snapshot failed; will use end state).")
+                            + " Move around, attack/mine, switch F5/slots, zoom, open GUIs, etc. Run /diag save or exit the world to save.");
             diagInfo(
                     "[OneClient-Diag] Started recording scenario='"
                             + recordingName
                             + "' world='"
                             + recordingWorldFolder
-                            + "' dayTime="
+                            + "' initialSnapshot="
+                            + initialSnapshotReady
+                            + " dayTime="
                             + recordingStartDayTime
                             + " weather="
                             + recordingStartWeather);
@@ -3174,6 +3203,16 @@ public final class BenchRuntime {
                             ? Collections.emptyList()
                             : new ArrayList<>(pendingHeadPressedKeys);
             pendingHeadPressedKeys.clear();
+            if (swingTriggered || keys.contains("key.attack") || keys.contains("key.use")) {
+                int cx = ((int) Math.floor(x)) >> 4;
+                int cz = ((int) Math.floor(z)) >> 4;
+                for (int dx = -1; dx <= 1; dx++) {
+                    for (int dz = -1; dz <= 1; dz++) {
+                        long packed = (((long) (cx + dx)) << 32) | ((cz + dz) & 0xFFFFFFFFL);
+                        recordedModifiedChunks.add(packed);
+                    }
+                }
+            }
             return new TickFrame(tickIdx, x, y, z, yaw, pitch, perspective, flags, hotbar, keys);
         } catch (Throwable ignored) {
             return null;
@@ -3297,6 +3336,34 @@ public final class BenchRuntime {
                 && !"class_408".equals(simple);
     }
 
+    private static Method findSetScreenMethod(Class<?> mcClass) {
+        String[] names = {"setScreen", "method_1507", "m_52715402"};
+        for (String name : names) {
+            Class<?> cls = mcClass;
+            while (cls != null) {
+                try {
+                    for (Method m : cls.getDeclaredMethods()) {
+                        if (name.equals(m.getName()) && m.getParameterCount() == 1) {
+                            String pName = m.getParameterTypes()[0].getName();
+                            if (pName.contains("Screen")
+                                    || pName.contains("class_437")
+                                    || pName.contains("C_60530270")) {
+                                try {
+                                    m.setAccessible(true);
+                                    return m;
+                                } catch (Throwable ignored) {
+                                }
+                            }
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+                cls = cls.getSuperclass();
+            }
+        }
+        return findOneArgMethod(mcClass, "setScreen", "method_1507", "m_52715402");
+    }
+
     private static void closeCurrentScreen(Object mc) {
         if (mc == null) {
             return;
@@ -3316,8 +3383,17 @@ public final class BenchRuntime {
             }
             if (cachedDirectSetScreenMethod != null) {
                 cachedDirectSetScreenMethod.invoke(mc, new Object[] {null});
+                return;
             }
-        } catch (Throwable ignored) {
+            if (!screenCloseErrorLogged) {
+                screenCloseErrorLogged = true;
+                diagErr("[OneClient-Diag] closeCurrentScreen: setScreen method not resolved.");
+            }
+        } catch (Throwable err) {
+            if (!screenCloseErrorLogged) {
+                screenCloseErrorLogged = true;
+                diagErr("[OneClient-Diag] closeCurrentScreen failed: " + err);
+            }
         }
     }
 
@@ -3385,8 +3461,50 @@ public final class BenchRuntime {
                 boolean down = invokeBooleanZeroArg(km, cachedKeyIsDownMethod);
                 int clicks =
                         cachedKeyClickCountField != null ? cachedKeyClickCountField.getInt(km) : 0;
-                if ((down || clicks > 0) && !out.contains(name)) {
+                Integer prevObj = lastRecordedClickCounts.get(name);
+                int prevClicks = prevObj != null ? prevObj.intValue() : 0;
+                lastRecordedClickCounts.put(name, Integer.valueOf(clicks));
+                // Use delta (clicks > prevClicks) instead of (clicks > 0) so hold-only mod keys
+                // like Zoomify that poll isDown() without calling consumeClick() release cleanly.
+                if ((down || clicks > prevClicks) && !out.contains(name)) {
                     out.add(name);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private static void clearPendingKeyClicksForScreenClose(Object mc, List<String> currKeys) {
+        Object[] mappings = resolveKeyMappingsArray(mc);
+        if (mappings == null || mappings.length == 0) {
+            return;
+        }
+        for (Object km : mappings) {
+            if (km == null) {
+                continue;
+            }
+            ensureKeyMappingReflectionInitialized(km);
+            if (cachedKeyGetNameMethod == null) {
+                continue;
+            }
+            try {
+                Object nameObj = cachedKeyGetNameMethod.invoke(km);
+                if (!(nameObj instanceof String)) {
+                    continue;
+                }
+                String name = (String) nameObj;
+                if (EXCLUDED_KEY_MAPPINGS.contains(name)) {
+                    continue;
+                }
+                if (currKeys != null && currKeys.contains(name)) {
+                    continue;
+                }
+                if (cachedKeyClickCountField != null) {
+                    cachedKeyClickCountField.setInt(km, 0);
+                }
+                if (cachedKeySetDownMethod != null
+                        && (replayActiveKeys.contains(name) || "key.inventory".equals(name))) {
+                    cachedKeySetDownMethod.invoke(km, Boolean.FALSE);
                 }
             } catch (Throwable ignored) {
             }
@@ -3397,10 +3515,13 @@ public final class BenchRuntime {
         if (curr == null) {
             return;
         }
-        boolean prevScreenOpen = prev != null && (prev.flags & TICK_FLAG_SCREEN_OPEN) != 0;
+        // Level-triggered screen close: whenever the recording expects no gameplay screen open,
+        // close any open screen and flush stale clickCount so handleKeybinds() in this same tick
+        // cannot immediately re-open Inventory/mod menus.
         boolean currScreenOpen = (curr.flags & TICK_FLAG_SCREEN_OPEN) != 0;
-        if (prevScreenOpen && !currScreenOpen && isNonPauseGameplayScreenOpen(mc)) {
+        if (!currScreenOpen && isNonPauseGameplayScreenOpen(mc)) {
             closeCurrentScreen(mc);
+            clearPendingKeyClicksForScreenClose(mc, curr.keys);
         }
 
         if (curr.keys.isEmpty() && replayActiveKeys.isEmpty()) {
@@ -3439,6 +3560,9 @@ public final class BenchRuntime {
                     }
                 } else if (wasDown) {
                     cachedKeySetDownMethod.invoke(km, Boolean.FALSE);
+                    if (cachedKeyClickCountField != null) {
+                        cachedKeyClickCountField.setInt(km, 0);
+                    }
                 }
             } catch (Throwable ignored) {
             }
@@ -3467,6 +3591,9 @@ public final class BenchRuntime {
                         Object nameObj = cachedKeyGetNameMethod.invoke(km);
                         if (nameObj instanceof String && replayActiveKeys.contains(nameObj)) {
                             cachedKeySetDownMethod.invoke(km, Boolean.FALSE);
+                            if (cachedKeyClickCountField != null) {
+                                cachedKeyClickCountField.setInt(km, 0);
+                            }
                         }
                     } catch (Throwable ignored) {
                     }
@@ -3476,6 +3603,118 @@ public final class BenchRuntime {
         }
         if (isNonPauseGameplayScreenOpen(mc)) {
             closeCurrentScreen(mc);
+        }
+    }
+
+    private static boolean snapshotInitialWorldForRecording(Object mc, String worldFolder) {
+        try {
+            Object server = resolveSingleplayerServer(mc);
+            if (server == null) {
+                return false;
+            }
+            File baseDir = resolveGameDirectory(mc);
+            final Path srcWorld = baseDir.toPath().resolve("saves").resolve(worldFolder);
+            final Path dstSnapshot = baseDir.toPath().resolve(INITIAL_WORLD_SNAPSHOT_DIR);
+            if (!Files.isDirectory(srcWorld)) {
+                return false;
+            }
+
+            final CountDownLatch latch = new CountDownLatch(1);
+            final boolean[] okHolder = new boolean[] {false};
+            Runnable snapshotTask =
+                    () -> {
+                        try {
+                            flushIntegratedServerOnServerThread(server);
+                            deleteDirectoryQuietly(dstSnapshot);
+                            copyDirectorySkippingLock(srcWorld, dstSnapshot);
+                            okHolder[0] = Files.isRegularFile(dstSnapshot.resolve("level.dat"));
+                        } catch (Throwable err) {
+                            diagErr("[OneClient-Diag] Initial world snapshot failed: " + err);
+                        } finally {
+                            latch.countDown();
+                        }
+                    };
+
+            if (server instanceof Executor) {
+                ((Executor) server).execute(snapshotTask);
+                boolean finished = latch.await(15, TimeUnit.SECONDS);
+                if (!finished) {
+                    diagErr("[OneClient-Diag] Timed out waiting for initial world snapshot.");
+                    return false;
+                }
+                return okHolder[0];
+            }
+            snapshotTask.run();
+            return okHolder[0];
+        } catch (Throwable err) {
+            diagErr("[OneClient-Diag] snapshotInitialWorldForRecording error: " + err);
+            return false;
+        }
+    }
+
+    private static void flushIntegratedServerOnServerThread(Object server) {
+        try {
+            Class<?> cls = server.getClass();
+            while (cls != null) {
+                for (Method m : cls.getDeclaredMethods()) {
+                    String n = m.getName();
+                    Class<?>[] pts = m.getParameterTypes();
+                    if (("saveEverything".equals(n) || "method_3723".equals(n))
+                            && pts.length == 3
+                            && pts[0] == boolean.class
+                            && pts[1] == boolean.class
+                            && pts[2] == boolean.class) {
+                        m.setAccessible(true);
+                        m.invoke(server, Boolean.FALSE, Boolean.TRUE, Boolean.TRUE);
+                        return;
+                    }
+                }
+                cls = cls.getSuperclass();
+            }
+        } catch (Throwable err) {
+            diagErr("[OneClient-Diag] saveEverything invoke warning: " + err);
+        }
+        executeServerCommandOnServerThread(server, "save-all flush", false);
+    }
+
+    private static void deleteDirectoryQuietly(Path dir) {
+        if (!Files.exists(dir)) {
+            return;
+        }
+        try (Stream<Path> walk = Files.walk(dir)) {
+            List<Path> paths = new ArrayList<>();
+            walk.forEach(paths::add);
+            Collections.reverse(paths);
+            for (Path p : paths) {
+                try {
+                    Files.deleteIfExists(p);
+                } catch (Throwable ignored) {
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void copyDirectorySkippingLock(Path src, Path dst) throws Exception {
+        try (Stream<Path> walk = Files.walk(src)) {
+            List<Path> paths = new ArrayList<>();
+            walk.forEach(paths::add);
+            for (Path sourcePath : paths) {
+                Path rel = src.relativize(sourcePath);
+                if (rel.getFileName() != null
+                        && "session.lock".equalsIgnoreCase(rel.getFileName().toString())) {
+                    continue;
+                }
+                Path targetPath = dst.resolve(rel);
+                if (Files.isDirectory(sourcePath)) {
+                    Files.createDirectories(targetPath);
+                } else {
+                    if (targetPath.getParent() != null) {
+                        Files.createDirectories(targetPath.getParent());
+                    }
+                    Files.copy(sourcePath, targetPath, StandardCopyOption.REPLACE_EXISTING);
+                }
+            }
         }
     }
 
@@ -3583,12 +3822,30 @@ public final class BenchRuntime {
                     .append(escapeJson(recordingWorldFolder))
                     .append("\",\n");
             sb.append("  \"mc_version\": \"").append(escapeJson(mcVersion)).append("\",\n");
+            if (initialSnapshotReady) {
+                sb.append("  \"initial_world_dir\": \"")
+                        .append(INITIAL_WORLD_SNAPSHOT_DIR)
+                        .append("\",\n");
+            }
             if (recordingStartDayTime >= 0L) {
                 sb.append("  \"start_day_time\": ").append(recordingStartDayTime).append(",\n");
             }
             sb.append("  \"start_weather\": \"")
                     .append(escapeJson(recordingStartWeather))
                     .append("\",\n");
+            if (!recordedModifiedChunks.isEmpty()) {
+                sb.append("  \"modified_chunks\": [");
+                int ci = 0;
+                for (Long packed : recordedModifiedChunks) {
+                    if (ci++ > 0) {
+                        sb.append(',');
+                    }
+                    int cx = (int) (packed.longValue() >> 32);
+                    int cz = (int) packed.longValue();
+                    sb.append('[').append(cx).append(',').append(cz).append(']');
+                }
+                sb.append("],\n");
+            }
             sb.append("  \"ticks\": [\n");
             for (int i = 0; i < recordedTicks.size(); i++) {
                 TickFrame f = recordedTicks.get(i);
@@ -3634,7 +3891,11 @@ public final class BenchRuntime {
                             + outPath
                             + " ("
                             + recordedTicks.size()
-                            + " ticks, dayTime="
+                            + " ticks, initialSnapshot="
+                            + initialSnapshotReady
+                            + ", modifiedChunks="
+                            + recordedModifiedChunks.size()
+                            + ", dayTime="
                             + recordingStartDayTime
                             + ", weather="
                             + recordingStartWeather
@@ -3648,6 +3909,7 @@ public final class BenchRuntime {
 
     private static void loadReplayRecording() {
         replayTicks.clear();
+        replayPregenChunks.clear();
         replayStartDayTime = -1L;
         replayStartWeather = "clear";
         try {
@@ -3665,6 +3927,7 @@ public final class BenchRuntime {
             String header = json.substring(0, ticksIdx);
             replayStartDayTime = matchJsonLongDefault(header, "start_day_time", -1L);
             replayStartWeather = matchJsonStringDefault(header, "start_weather", "clear");
+            matchJsonChunkPairs(header, "pregen_chunks", replayPregenChunks);
             int arrStart = json.indexOf('[', ticksIdx);
             int arrEnd = json.lastIndexOf(']');
             if (arrStart < 0 || arrEnd <= arrStart) {
@@ -3696,9 +3959,50 @@ public final class BenchRuntime {
                             + replayStartDayTime
                             + ", weather="
                             + replayStartWeather
+                            + ", pregenChunks="
+                            + replayPregenChunks.size()
                             + ")");
         } catch (Throwable err) {
             diagErr("[OneClient-Diag] Failed to load replay recording: " + err);
+        }
+    }
+
+    private static void matchJsonChunkPairs(String header, String key, List<int[]> out) {
+        int keyIdx = header.indexOf("\"" + key + "\"");
+        if (keyIdx < 0) {
+            return;
+        }
+        int outerStart = header.indexOf('[', keyIdx);
+        if (outerStart < 0) {
+            return;
+        }
+        int depth = 0;
+        int outerEnd = -1;
+        for (int i = outerStart; i < header.length(); i++) {
+            char c = header.charAt(i);
+            if (c == '[') {
+                depth++;
+            } else if (c == ']') {
+                depth--;
+                if (depth == 0) {
+                    outerEnd = i;
+                    break;
+                }
+            }
+        }
+        if (outerEnd <= outerStart) {
+            return;
+        }
+        String body = header.substring(outerStart + 1, outerEnd);
+        Pattern pairPat = Pattern.compile("\\[\\s*(-?\\d+)\\s*,\\s*(-?\\d+)\\s*\\]");
+        Matcher m = pairPat.matcher(body);
+        while (m.find()) {
+            try {
+                int cx = Integer.parseInt(m.group(1));
+                int cz = Integer.parseInt(m.group(2));
+                out.add(new int[] {cx, cz});
+            } catch (NumberFormatException ignored) {
+            }
         }
     }
 
