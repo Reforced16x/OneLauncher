@@ -17,6 +17,11 @@ public abstract class MinecraftBenchMixin {
         BenchRuntime.onRenderFrame(0L);
     }
 
+    @Inject(method = "tick", at = @At("HEAD"))
+    private void oneclient$onClientTickHead(CallbackInfo ci) {
+        BenchRuntime.onClientTickHead(this);
+    }
+
     @Inject(method = "tick", at = @At("TAIL"))
     private void oneclient$onClientTick(CallbackInfo ci) {
         BenchRuntime.onClientTick(this);

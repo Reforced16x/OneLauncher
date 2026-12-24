@@ -40,9 +40,9 @@ pub use scenarios::{
     BENCHMARK_RECORDING_FILE, BENCHMARK_RECORDING_STAGING_FILE, DiagnosticRecording,
     DiagnosticRecordingTick, DiagnosticScenario, DiagnosticScenarioManifest,
     SCENARIO_MANIFEST_FILE, SCENARIO_RECORDING_FILE, SCENARIO_WORLD_DIR_NAME,
-    TICK_FLAG_HUD_HIDDEN, TICK_FLAG_SNEAK, TICK_FLAG_SPRINT, TICK_FLAG_SWING,
-    discover_diagnostic_scenarios, discover_diagnostic_scenarios_in, import_staged_recording,
-    presets_root_dir, scenarios_root_dir,
+    TICK_FLAG_HUD_HIDDEN, TICK_FLAG_SCREEN_OPEN, TICK_FLAG_SNEAK, TICK_FLAG_SPRINT,
+    TICK_FLAG_SWING, discover_diagnostic_scenarios, discover_diagnostic_scenarios_in,
+    import_staged_recording, presets_root_dir, scenarios_root_dir,
 };
 pub use world_routing::{
     AutoLoadRoute, AutoLoadStrategy, BENCHMARK_TEMP_MARKER, BENCHMARK_WORLD_FOLDER, InjectedWorld,

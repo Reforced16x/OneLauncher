@@ -22,6 +22,11 @@ public abstract class MinecraftIntermediaryBenchMixin {
         BenchRuntime.onRenderFrame(0L);
     }
 
+    @Inject(method = "method_1574()V", at = @At("HEAD"), remap = false, require = 0)
+    private void oneclient$onIntermediaryClientTickHead(CallbackInfo ci) {
+        BenchRuntime.onClientTickHead(this);
+    }
+
     @Inject(method = "method_1574()V", at = @At("TAIL"), remap = false, require = 0)
     private void oneclient$onIntermediaryClientTick(CallbackInfo ci) {
         BenchRuntime.onClientTick(this);

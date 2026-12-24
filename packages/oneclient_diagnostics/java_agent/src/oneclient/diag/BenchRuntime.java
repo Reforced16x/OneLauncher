@@ -91,12 +91,44 @@ public final class BenchRuntime {
     private static boolean otherWorldReported;
     private static boolean playerPicksWorld;
 
-    // Recording & replay state (tick-synced 20 TPS pose + action macro).
+    // Recording & replay state (tick-synced 20 TPS pose + KeyMapping action macro).
     private static final int TICK_FLAG_SPRINT = 1 << 0;
     private static final int TICK_FLAG_SNEAK = 1 << 1;
     private static final int TICK_FLAG_SWING = 1 << 2;
     private static final int TICK_FLAG_HUD_HIDDEN = 1 << 3;
+    private static final int TICK_FLAG_SCREEN_OPEN = 1 << 4;
     private static final int MAX_RECORDING_TICKS = 6000;
+
+    private static final Set<String> EXCLUDED_KEY_MAPPINGS =
+            Collections.unmodifiableSet(
+                    new LinkedHashSet<>(
+                            Arrays.asList(
+                                    "key.forward",
+                                    "key.back",
+                                    "key.left",
+                                    "key.right",
+                                    "key.jump",
+                                    "key.sprint",
+                                    "key.sneak",
+                                    "key.hotbar.1",
+                                    "key.hotbar.2",
+                                    "key.hotbar.3",
+                                    "key.hotbar.4",
+                                    "key.hotbar.5",
+                                    "key.hotbar.6",
+                                    "key.hotbar.7",
+                                    "key.hotbar.8",
+                                    "key.hotbar.9",
+                                    "key.togglePerspective",
+                                    "key.chat",
+                                    "key.command",
+                                    "key.screenshot",
+                                    "key.fullscreen",
+                                    "key.saveToolbarActivator",
+                                    "key.loadToolbarActivator",
+                                    "key.spectatorOutlines",
+                                    "key.smoothCamera",
+                                    "key.socialInteractions")));
 
     private static final class TickFrame {
         final int tick;
@@ -108,6 +140,7 @@ public final class BenchRuntime {
         final int perspective;
         final int flags;
         final int hotbar;
+        final List<String> keys;
 
         TickFrame(
                 int tick,
@@ -118,7 +151,8 @@ public final class BenchRuntime {
                 float pitch,
                 int perspective,
                 int flags,
-                int hotbar) {
+                int hotbar,
+                List<String> keys) {
             this.tick = tick;
             this.x = x;
             this.y = y;
@@ -128,6 +162,7 @@ public final class BenchRuntime {
             this.perspective = perspective;
             this.flags = flags;
             this.hotbar = hotbar;
+            this.keys = keys != null ? keys : Collections.emptyList();
         }
     }
 
@@ -135,14 +170,19 @@ public final class BenchRuntime {
     private static boolean recordingActive;
     private static String recordingName = "";
     private static String recordingWorldFolder = "";
+    private static long recordingStartDayTime = -1L;
+    private static String recordingStartWeather = "clear";
     private static final List<TickFrame> recordedTicks = new ArrayList<>();
+    private static final List<String> pendingHeadPressedKeys = new ArrayList<>();
     private static boolean wasInWorldDuringRecord;
     private static float lastRecordedAttackAnim;
     private static final List<TickFrame> replayTicks = new ArrayList<>();
+    private static long replayStartDayTime = -1L;
+    private static String replayStartWeather = "clear";
     private static int replayTickIndex;
-    private static long replayLastTickNs;
     private static TickFrame replayPrevFrame;
     private static TickFrame replayCurrFrame;
+    private static final Set<String> replayActiveKeys = new LinkedHashSet<>();
 
     // Cached reflection handles for player/options pose & actions.
     private static volatile Class<?> cachedPlayerClass;
@@ -158,6 +198,9 @@ public final class BenchRuntime {
     private static Method cachedSetYHeadRotMethod;
     private static Field cachedYRotOField;
     private static Field cachedXRotOField;
+    private static Field cachedYHeadRotOField;
+    private static Field cachedYBodyRotField;
+    private static Field cachedYBodyRotOField;
     private static Field cachedXOField;
     private static Field cachedYOField;
     private static Field cachedZOField;
@@ -173,6 +216,12 @@ public final class BenchRuntime {
     private static Method cachedGetInventoryMethod;
     private static Field cachedInventoryField;
     private static Field cachedHideGuiField;
+    private static Field cachedKeyMappingsField;
+    private static volatile Class<?> cachedKeyMappingClass;
+    private static Method cachedKeyGetNameMethod;
+    private static Method cachedKeyIsDownMethod;
+    private static Method cachedKeySetDownMethod;
+    private static Field cachedKeyClickCountField;
     private static Method cachedGetCameraTypeMethod;
     private static Method cachedSetCameraTypeMethod;
     private static Object[] cachedCameraTypeValues;
@@ -492,15 +541,6 @@ public final class BenchRuntime {
             return;
         }
         long nowNs = System.nanoTime();
-        if (isReplayMode() && replayPrevFrame != null && replayCurrFrame != null && lastMcRef != null) {
-            double alpha = (nowNs - replayLastTickNs) / 50_000_000.0;
-            if (alpha < 0.0) {
-                alpha = 0.0;
-            } else if (alpha > 1.0) {
-                alpha = 1.0;
-            }
-            interpolateReplayPose(lastMcRef, replayPrevFrame, replayCurrFrame, alpha);
-        }
         if (lastFrameWallNs > 0L) {
             long deltaNs = nowNs - lastFrameWallNs;
             if (deltaNs > 0L && deltaNs < 10_000_000_000L) {
@@ -511,6 +551,41 @@ public final class BenchRuntime {
             }
         }
         lastFrameWallNs = nowNs;
+    }
+
+    /**
+     * Runs at the HEAD of {@code Minecraft.tick()} before {@code handleKeybinds()} consumes
+     * {@code KeyMapping.clickCount}. Records active keybinds in record mode and injects
+     * recorded keybinds + screen-close transitions in replay mode.
+     */
+    public static void onClientTickHead(Object mc) {
+        try {
+            if (!isActive() || mc == null) {
+                return;
+            }
+            lastMcRef = mc;
+            ensureMcReflectionInitialized(mc);
+
+            if (isRecordMode()) {
+                pendingHeadPressedKeys.clear();
+                if (recordingActive
+                        && isWorldAndPlayerReady(mc)
+                        && resolveSingleplayerServer(mc) != null) {
+                    capturePressedKeyMappings(mc, pendingHeadPressedKeys);
+                }
+                return;
+            }
+
+            if (isReplayMode()
+                    && stage == Stage.CAPTURING
+                    && !replayTicks.isEmpty()
+                    && replayTickIndex < replayTicks.size()
+                    && isWorldAndPlayerReady(mc)) {
+                TickFrame curr = replayTicks.get(replayTickIndex);
+                applyReplayKeysAtTickHead(mc, replayCurrFrame, curr);
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     public static void onClientTick(Object mc) {
@@ -539,6 +614,7 @@ public final class BenchRuntime {
                 if (stage == Stage.WARMUP
                         || stage == Stage.STARTING_SPARK
                         || stage == Stage.CAPTURING) {
+                    releaseAllReplayedKeys(mc);
                     stage = Stage.WAITING_FOR_WORLD;
                 }
                 tryAutoJoinLegacyWorld(mc);
@@ -569,7 +645,8 @@ public final class BenchRuntime {
                     ensureWindowFullscreen(mc);
                     if (isReplayMode() && !replayTicks.isEmpty()) {
                         lockSceneForReplay(mc);
-                        applyReplayTick(mc, replayTicks.get(0), false);
+                        TickFrame first = replayTicks.get(0);
+                        applyReplayTick(mc, first, first, false);
                     } else {
                         lockScene(mc);
                     }
@@ -585,7 +662,8 @@ public final class BenchRuntime {
 
                 case WARMUP:
                     if (isReplayMode() && !replayTicks.isEmpty()) {
-                        applyReplayTick(mc, replayTicks.get(0), false);
+                        TickFrame first = replayTicks.get(0);
+                        applyReplayTick(mc, first, first, false);
                     }
                     if (now - stageStartNs >= warmupSecs * 1_000_000_000L) {
                         sparkStarted =
@@ -594,17 +672,18 @@ public final class BenchRuntime {
                             stage = Stage.STARTING_SPARK;
                             stageStartNs = now;
                         } else {
-                            beginCaptureStage(now);
+                            beginCaptureStage(mc, now);
                         }
                     }
                     break;
 
                 case STARTING_SPARK:
                     if (isReplayMode() && !replayTicks.isEmpty()) {
-                        applyReplayTick(mc, replayTicks.get(0), false);
+                        TickFrame first = replayTicks.get(0);
+                        applyReplayTick(mc, first, first, false);
                     }
                     if (now - stageStartNs >= 250_000_000L) {
-                        beginCaptureStage(now);
+                        beginCaptureStage(mc, now);
                     }
                     break;
 
@@ -614,10 +693,10 @@ public final class BenchRuntime {
                     if (isReplayMode() && !replayTicks.isEmpty()) {
                         if (replayTickIndex < replayTicks.size()) {
                             TickFrame curr = replayTicks.get(replayTickIndex);
-                            replayPrevFrame = replayCurrFrame != null ? replayCurrFrame : curr;
+                            TickFrame prev = replayCurrFrame != null ? replayCurrFrame : curr;
+                            replayPrevFrame = prev;
                             replayCurrFrame = curr;
-                            replayLastTickNs = now;
-                            applyReplayTick(mc, curr, true);
+                            applyReplayTick(mc, prev, curr, true);
                             replayTickIndex++;
                         }
                         if (replayTickIndex >= replayTicks.size()) {
@@ -625,6 +704,7 @@ public final class BenchRuntime {
                         }
                     }
                     if (replayFinished || now - stageStartNs >= durationSecs * 1_000_000_000L) {
+                        releaseAllReplayedKeys(mc);
                         double elapsedSecs = (now - stageStartNs) / 1_000_000_000.0;
                         writeTelemetryFile(mc, elapsedSecs);
                         if (sparkStarted) {
@@ -921,7 +1001,7 @@ public final class BenchRuntime {
         }
     }
 
-    private static void beginCaptureStage(long nowNs) {
+    private static void beginCaptureStage(Object mc, long nowNs) {
         stage = Stage.CAPTURING;
         stageStartNs = nowNs;
         frameSampleCount = 0;
@@ -933,9 +1013,16 @@ public final class BenchRuntime {
         lastTotalGcMs = readTotalGcMillis();
         maxGcTickDeltaMs = 0;
         replayTickIndex = 0;
-        replayLastTickNs = nowNs;
         replayPrevFrame = null;
         replayCurrFrame = null;
+        replayActiveKeys.clear();
+        if (isReplayMode() && mc != null) {
+            if (replayStartDayTime >= 0L) {
+                dispatchServerCommand(mc, "time set " + replayStartDayTime);
+            }
+            dispatchServerCommand(mc, "gamerule doDaylightCycle true");
+            dispatchServerCommand(mc, "gamerule advance_time true");
+        }
         diagInfo(
                 "[OneClient-Diag] Started "
                         + durationSecs
@@ -1482,13 +1569,36 @@ public final class BenchRuntime {
     }
 
     /**
-     * Locks weather and daylight cycle for a recorded scenario without overriding the player's
-     * recorded gamemode, HUD visibility, or coordinates.
+     * Anchors the world's starting time, weather, and tick-0 player coordinates during warmup.
+     * Daylight cycle is unfrozen on the exact tick CAPTURING begins while weather stays locked
+     * to the recorded weather state so RNG weather cannot skew passes.
      */
     private static void lockSceneForReplay(Object mc) {
         dispatchServerCommand(mc, "gamerule doDaylightCycle false");
         dispatchServerCommand(mc, "gamerule advance_time false");
-        dispatchServerCommand(mc, "weather clear 6000");
+        dispatchServerCommand(mc, "gamerule doWeatherCycle false");
+        dispatchServerCommand(mc, "gamerule advance_weather false");
+        if (replayStartDayTime >= 0L) {
+            dispatchServerCommand(mc, "time set " + replayStartDayTime);
+        }
+        String weather =
+                ("rain".equals(replayStartWeather) || "thunder".equals(replayStartWeather))
+                        ? replayStartWeather
+                        : "clear";
+        dispatchServerCommand(mc, "weather " + weather + " 1000000");
+        if (!replayTicks.isEmpty()) {
+            TickFrame t0 = replayTicks.get(0);
+            dispatchServerCommand(
+                    mc,
+                    String.format(
+                            Locale.ROOT,
+                            "tp @a %.4f %.4f %.4f %.3f %.3f",
+                            t0.x,
+                            t0.y,
+                            t0.z,
+                            t0.yaw,
+                            t0.pitch));
+        }
     }
 
     private static String resolveActiveWorldFolder(Object mc) {
@@ -2789,21 +2899,27 @@ public final class BenchRuntime {
                 return true;
             }
             recordedTicks.clear();
+            pendingHeadPressedKeys.clear();
             lastRecordedAttackAnim = 0.0f;
             recordingWorldFolder = folder.trim();
             recordingName = !arg.isEmpty() ? arg : recordingWorldFolder;
+            recordingStartDayTime = readLevelDayTime(mc);
+            recordingStartWeather = readLevelWeather(mc);
             recordingActive = true;
             sendLocalChatMessage(
                     mc,
                     "[OneClient-Diag] Recording started for '"
                             + recordingName
-                            + "'. Move around, switch F5/slots, swing, etc. Run /diag save or exit the world to save.");
-            System.out.println(
+                            + "'. Move around, attack/mine, switch F5/slots, zoom, open GUIs, etc. Run /diag save or exit the world to save.");
+            diagInfo(
                     "[OneClient-Diag] Started recording scenario='"
                             + recordingName
                             + "' world='"
                             + recordingWorldFolder
-                            + "'");
+                            + "' dayTime="
+                            + recordingStartDayTime
+                            + " weather="
+                            + recordingStartWeather);
             return true;
         }
 
@@ -2941,6 +3057,11 @@ public final class BenchRuntime {
                                 findFloatArgMethod(cls, "setYHeadRot", "method_5847");
                         cachedYRotOField = findAccessibleField(cls, "yRotO", "field_5982");
                         cachedXRotOField = findAccessibleField(cls, "xRotO", "field_6004");
+                        cachedYHeadRotOField =
+                                findAccessibleField(cls, "yHeadRotO", "field_6259");
+                        cachedYBodyRotField = findAccessibleField(cls, "yBodyRot", "field_6283");
+                        cachedYBodyRotOField =
+                                findAccessibleField(cls, "yBodyRotO", "field_6220");
                         cachedXOField = findAccessibleField(cls, "xo", "field_6014");
                         cachedYOField = findAccessibleField(cls, "yo", "field_6036");
                         cachedZOField = findAccessibleField(cls, "zo", "field_5969");
@@ -2979,6 +3100,7 @@ public final class BenchRuntime {
         if (options != null && cachedGetCameraTypeMethod == null) {
             Class<?> optCls = options.getClass();
             cachedHideGuiField = findAccessibleField(optCls, "hideGui", "field_1842");
+            cachedKeyMappingsField = findAccessibleField(optCls, "keyMappings", "field_1839");
             cachedGetCameraTypeMethod = findZeroArgMethod(optCls, "getCameraType", "method_31044");
             cachedSetCameraTypeMethod = findOneArgMethod(optCls, "setCameraType", "method_31043");
             if (cachedSetCameraTypeMethod != null) {
@@ -3042,17 +3164,29 @@ public final class BenchRuntime {
             if (options != null && cachedHideGuiField != null && cachedHideGuiField.getBoolean(options)) {
                 flags |= TICK_FLAG_HUD_HIDDEN;
             }
+            if (isNonPauseGameplayScreenOpen(mc)) {
+                flags |= TICK_FLAG_SCREEN_OPEN;
+            }
 
             int hotbar = readSelectedHotbarSlot(player);
-            return new TickFrame(tickIdx, x, y, z, yaw, pitch, perspective, flags, hotbar);
+            List<String> keys =
+                    pendingHeadPressedKeys.isEmpty()
+                            ? Collections.emptyList()
+                            : new ArrayList<>(pendingHeadPressedKeys);
+            pendingHeadPressedKeys.clear();
+            return new TickFrame(tickIdx, x, y, z, yaw, pitch, perspective, flags, hotbar, keys);
         } catch (Throwable ignored) {
             return null;
         }
     }
 
-    private static void applyReplayTick(Object mc, TickFrame frame, boolean applyActions) {
-        if (mc == null || frame == null) {
+    private static void applyReplayTick(
+            Object mc, TickFrame prev, TickFrame curr, boolean applyActions) {
+        if (mc == null || curr == null) {
             return;
+        }
+        if (prev == null) {
+            prev = curr;
         }
         try {
             Object player = cachedPlayerField != null ? cachedPlayerField.get(mc) : null;
@@ -3062,63 +3196,85 @@ public final class BenchRuntime {
             }
             ensurePlayerReflectionInitialized(player, options);
 
+            double dx = curr.x - prev.x;
+            double dy = curr.y - prev.y;
+            double dz = curr.z - prev.z;
+            boolean teleportJump = (dx * dx + dy * dy + dz * dz) > 64.0;
+            double ox = teleportJump ? curr.x : prev.x;
+            double oy = teleportJump ? curr.y : prev.y;
+            double oz = teleportJump ? curr.z : prev.z;
+
+            float smoothYRotO = curr.yaw - wrapDegrees(curr.yaw - prev.yaw);
+            float smoothXRotO = prev.pitch;
+
             if (cachedSetPosMethod != null) {
-                cachedSetPosMethod.invoke(player, frame.x, frame.y, frame.z);
+                cachedSetPosMethod.invoke(player, curr.x, curr.y, curr.z);
             }
             if (cachedSetDeltaMovementMethod != null) {
                 cachedSetDeltaMovementMethod.invoke(player, 0.0, 0.0, 0.0);
             }
             if (cachedSetYRotMethod != null) {
-                cachedSetYRotMethod.invoke(player, frame.yaw);
+                cachedSetYRotMethod.invoke(player, curr.yaw);
             }
             if (cachedSetXRotMethod != null) {
-                cachedSetXRotMethod.invoke(player, frame.pitch);
+                cachedSetXRotMethod.invoke(player, curr.pitch);
             }
             if (cachedSetYHeadRotMethod != null) {
-                cachedSetYHeadRotMethod.invoke(player, frame.yaw);
+                cachedSetYHeadRotMethod.invoke(player, curr.yaw);
             }
             if (cachedXOField != null) {
-                cachedXOField.setDouble(player, frame.x);
+                cachedXOField.setDouble(player, ox);
             }
             if (cachedYOField != null) {
-                cachedYOField.setDouble(player, frame.y);
+                cachedYOField.setDouble(player, oy);
             }
             if (cachedZOField != null) {
-                cachedZOField.setDouble(player, frame.z);
+                cachedZOField.setDouble(player, oz);
             }
             if (cachedYRotOField != null) {
-                cachedYRotOField.setFloat(player, frame.yaw);
+                cachedYRotOField.setFloat(player, smoothYRotO);
             }
             if (cachedXRotOField != null) {
-                cachedXRotOField.setFloat(player, frame.pitch);
+                cachedXRotOField.setFloat(player, smoothXRotO);
+            }
+            if (cachedYHeadRotOField != null) {
+                cachedYHeadRotOField.setFloat(player, smoothYRotO);
+            }
+            if (cachedYBodyRotField != null) {
+                cachedYBodyRotField.setFloat(player, curr.yaw);
+            }
+            if (cachedYBodyRotOField != null) {
+                cachedYBodyRotOField.setFloat(player, smoothYRotO);
             }
 
             if (options != null) {
                 if (cachedSetCameraTypeMethod != null
                         && cachedCameraTypeValues != null
-                        && frame.perspective >= 0
-                        && frame.perspective < cachedCameraTypeValues.length) {
+                        && curr.perspective >= 0
+                        && curr.perspective < cachedCameraTypeValues.length) {
                     cachedSetCameraTypeMethod.invoke(
-                            options, cachedCameraTypeValues[frame.perspective]);
+                            options, cachedCameraTypeValues[curr.perspective]);
                 }
                 if (cachedHideGuiField != null) {
                     cachedHideGuiField.setBoolean(
-                            options, (frame.flags & TICK_FLAG_HUD_HIDDEN) != 0);
+                            options, (curr.flags & TICK_FLAG_HUD_HIDDEN) != 0);
                 }
             }
 
-            writeSelectedHotbarSlot(player, frame.hotbar);
+            writeSelectedHotbarSlot(player, curr.hotbar);
 
             if (applyActions) {
                 if (cachedSetSprintingMethod != null) {
                     cachedSetSprintingMethod.invoke(
-                            player, Boolean.valueOf((frame.flags & TICK_FLAG_SPRINT) != 0));
+                            player, Boolean.valueOf((curr.flags & TICK_FLAG_SPRINT) != 0));
                 }
                 if (cachedSetShiftKeyDownMethod != null) {
                     cachedSetShiftKeyDownMethod.invoke(
-                            player, Boolean.valueOf((frame.flags & TICK_FLAG_SNEAK) != 0));
+                            player, Boolean.valueOf((curr.flags & TICK_FLAG_SNEAK) != 0));
                 }
-                if ((frame.flags & TICK_FLAG_SWING) != 0
+                // Legacy recordings without KeyMapping data still fall back to visual swing.
+                if ((curr.flags & TICK_FLAG_SWING) != 0
+                        && !curr.keys.contains("key.attack")
                         && cachedSwingMethod != null
                         && cachedMainHandEnum != null) {
                     cachedSwingMethod.invoke(player, cachedMainHandEnum);
@@ -3128,30 +3284,231 @@ public final class BenchRuntime {
         }
     }
 
-    private static void interpolateReplayPose(
-            Object mc, TickFrame prev, TickFrame curr, double alpha) {
+    private static boolean isNonPauseGameplayScreenOpen(Object mc) {
+        Object screen = getCurrentScreen(mc);
+        if (screen == null) {
+            return false;
+        }
+        String simple = screen.getClass().getSimpleName();
+        return !"PauseScreen".equals(simple)
+                && !"class_433".equals(simple)
+                && !"C_55401126".equals(simple)
+                && !"ChatScreen".equals(simple)
+                && !"class_408".equals(simple);
+    }
+
+    private static void closeCurrentScreen(Object mc) {
+        if (mc == null) {
+            return;
+        }
         try {
-            Object player = cachedPlayerField != null ? cachedPlayerField.get(mc) : null;
-            if (player == null || cachedSetPosMethod == null) {
-                return;
+            if (cachedGuiField != null) {
+                Object gui = cachedGuiField.get(mc);
+                if (gui != null) {
+                    if (cachedGuiSetScreenMethod == null) {
+                        cachedGuiSetScreenMethod = findOneArgMethod(gui.getClass(), "setScreen");
+                    }
+                    if (cachedGuiSetScreenMethod != null) {
+                        cachedGuiSetScreenMethod.invoke(gui, new Object[] {null});
+                        return;
+                    }
+                }
             }
-            double x = prev.x + (curr.x - prev.x) * alpha;
-            double y = prev.y + (curr.y - prev.y) * alpha;
-            double z = prev.z + (curr.z - prev.z) * alpha;
-            float yaw = prev.yaw + wrapDegrees(curr.yaw - prev.yaw) * (float) alpha;
-            float pitch = prev.pitch + (curr.pitch - prev.pitch) * (float) alpha;
-            cachedSetPosMethod.invoke(player, x, y, z);
-            if (cachedSetYRotMethod != null) {
-                cachedSetYRotMethod.invoke(player, yaw);
-            }
-            if (cachedSetXRotMethod != null) {
-                cachedSetXRotMethod.invoke(player, pitch);
-            }
-            if (cachedSetYHeadRotMethod != null) {
-                cachedSetYHeadRotMethod.invoke(player, yaw);
+            if (cachedDirectSetScreenMethod != null) {
+                cachedDirectSetScreenMethod.invoke(mc, new Object[] {null});
             }
         } catch (Throwable ignored) {
         }
+    }
+
+    private static Object[] resolveKeyMappingsArray(Object mc) {
+        try {
+            Object options = cachedOptionsField != null ? cachedOptionsField.get(mc) : null;
+            if (options == null) {
+                return null;
+            }
+            if (cachedKeyMappingsField == null) {
+                cachedKeyMappingsField =
+                        findAccessibleField(options.getClass(), "keyMappings", "field_1839");
+            }
+            if (cachedKeyMappingsField == null) {
+                return null;
+            }
+            Object raw = cachedKeyMappingsField.get(options);
+            return raw instanceof Object[] ? (Object[]) raw : null;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static void ensureKeyMappingReflectionInitialized(Object km) {
+        if (km == null) {
+            return;
+        }
+        Class<?> cls = km.getClass();
+        if (cachedKeyMappingClass != cls) {
+            synchronized (BenchRuntime.class) {
+                if (cachedKeyMappingClass != cls) {
+                    cachedKeyGetNameMethod = findZeroArgMethod(cls, "getName", "method_1431");
+                    cachedKeyIsDownMethod = findZeroArgMethod(cls, "isDown", "method_1434");
+                    cachedKeySetDownMethod = findBooleanArgMethod(cls, "setDown", "method_23481");
+                    cachedKeyClickCountField =
+                            findAccessibleField(cls, "clickCount", "field_1661");
+                    cachedKeyMappingClass = cls;
+                }
+            }
+        }
+    }
+
+    private static void capturePressedKeyMappings(Object mc, List<String> out) {
+        Object[] mappings = resolveKeyMappingsArray(mc);
+        if (mappings == null || mappings.length == 0) {
+            return;
+        }
+        for (Object km : mappings) {
+            if (km == null) {
+                continue;
+            }
+            ensureKeyMappingReflectionInitialized(km);
+            if (cachedKeyGetNameMethod == null) {
+                continue;
+            }
+            try {
+                Object nameObj = cachedKeyGetNameMethod.invoke(km);
+                if (!(nameObj instanceof String)) {
+                    continue;
+                }
+                String name = (String) nameObj;
+                if (EXCLUDED_KEY_MAPPINGS.contains(name)) {
+                    continue;
+                }
+                boolean down = invokeBooleanZeroArg(km, cachedKeyIsDownMethod);
+                int clicks =
+                        cachedKeyClickCountField != null ? cachedKeyClickCountField.getInt(km) : 0;
+                if ((down || clicks > 0) && !out.contains(name)) {
+                    out.add(name);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private static void applyReplayKeysAtTickHead(Object mc, TickFrame prev, TickFrame curr) {
+        if (curr == null) {
+            return;
+        }
+        boolean prevScreenOpen = prev != null && (prev.flags & TICK_FLAG_SCREEN_OPEN) != 0;
+        boolean currScreenOpen = (curr.flags & TICK_FLAG_SCREEN_OPEN) != 0;
+        if (prevScreenOpen && !currScreenOpen && isNonPauseGameplayScreenOpen(mc)) {
+            closeCurrentScreen(mc);
+        }
+
+        if (curr.keys.isEmpty() && replayActiveKeys.isEmpty()) {
+            return;
+        }
+        Object[] mappings = resolveKeyMappingsArray(mc);
+        if (mappings == null || mappings.length == 0) {
+            return;
+        }
+        Set<String> targetKeys =
+                curr.keys.isEmpty() ? Collections.emptySet() : new LinkedHashSet<>(curr.keys);
+        for (Object km : mappings) {
+            if (km == null) {
+                continue;
+            }
+            ensureKeyMappingReflectionInitialized(km);
+            if (cachedKeyGetNameMethod == null || cachedKeySetDownMethod == null) {
+                continue;
+            }
+            try {
+                Object nameObj = cachedKeyGetNameMethod.invoke(km);
+                if (!(nameObj instanceof String)) {
+                    continue;
+                }
+                String name = (String) nameObj;
+                if (EXCLUDED_KEY_MAPPINGS.contains(name)) {
+                    continue;
+                }
+                boolean wantDown = targetKeys.contains(name);
+                boolean wasDown = replayActiveKeys.contains(name);
+                if (wantDown) {
+                    cachedKeySetDownMethod.invoke(km, Boolean.TRUE);
+                    if (!wasDown && cachedKeyClickCountField != null) {
+                        int clicks = cachedKeyClickCountField.getInt(km);
+                        cachedKeyClickCountField.setInt(km, clicks + 1);
+                    }
+                } else if (wasDown) {
+                    cachedKeySetDownMethod.invoke(km, Boolean.FALSE);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        replayActiveKeys.clear();
+        replayActiveKeys.addAll(targetKeys);
+    }
+
+    private static void releaseAllReplayedKeys(Object mc) {
+        if (mc == null) {
+            replayActiveKeys.clear();
+            return;
+        }
+        if (!replayActiveKeys.isEmpty()) {
+            Object[] mappings = resolveKeyMappingsArray(mc);
+            if (mappings != null) {
+                for (Object km : mappings) {
+                    if (km == null) {
+                        continue;
+                    }
+                    ensureKeyMappingReflectionInitialized(km);
+                    if (cachedKeyGetNameMethod == null || cachedKeySetDownMethod == null) {
+                        continue;
+                    }
+                    try {
+                        Object nameObj = cachedKeyGetNameMethod.invoke(km);
+                        if (nameObj instanceof String && replayActiveKeys.contains(nameObj)) {
+                            cachedKeySetDownMethod.invoke(km, Boolean.FALSE);
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+            replayActiveKeys.clear();
+        }
+        if (isNonPauseGameplayScreenOpen(mc)) {
+            closeCurrentScreen(mc);
+        }
+    }
+
+    private static long readLevelDayTime(Object mc) {
+        try {
+            Object level = cachedLevelField != null ? cachedLevelField.get(mc) : null;
+            if (level == null) {
+                return -1L;
+            }
+            Object res = invokeZeroArgAny(level, "getDayTime", "method_8532");
+            return res instanceof Number ? ((Number) res).longValue() : -1L;
+        } catch (Throwable ignored) {
+            return -1L;
+        }
+    }
+
+    private static String readLevelWeather(Object mc) {
+        try {
+            Object level = cachedLevelField != null ? cachedLevelField.get(mc) : null;
+            if (level == null) {
+                return "clear";
+            }
+            Object thunder = invokeZeroArgAny(level, "isThundering", "method_8546");
+            if (Boolean.TRUE.equals(thunder)) {
+                return "thunder";
+            }
+            Object rain = invokeZeroArgAny(level, "isRaining", "method_8419");
+            if (Boolean.TRUE.equals(rain)) {
+                return "rain";
+            }
+        } catch (Throwable ignored) {
+        }
+        return "clear";
     }
 
     private static float wrapDegrees(float deg) {
@@ -3226,6 +3583,12 @@ public final class BenchRuntime {
                     .append(escapeJson(recordingWorldFolder))
                     .append("\",\n");
             sb.append("  \"mc_version\": \"").append(escapeJson(mcVersion)).append("\",\n");
+            if (recordingStartDayTime >= 0L) {
+                sb.append("  \"start_day_time\": ").append(recordingStartDayTime).append(",\n");
+            }
+            sb.append("  \"start_weather\": \"")
+                    .append(escapeJson(recordingStartWeather))
+                    .append("\",\n");
             sb.append("  \"ticks\": [\n");
             for (int i = 0; i < recordedTicks.size(); i++) {
                 TickFrame f = recordedTicks.get(i);
@@ -3246,8 +3609,18 @@ public final class BenchRuntime {
                         .append(",\"f\":")
                         .append(f.flags)
                         .append(",\"h\":")
-                        .append(f.hotbar)
-                        .append("}");
+                        .append(f.hotbar);
+                if (f.keys != null && !f.keys.isEmpty()) {
+                    sb.append(",\"k\":[");
+                    for (int ki = 0; ki < f.keys.size(); ki++) {
+                        if (ki > 0) {
+                            sb.append(',');
+                        }
+                        sb.append('"').append(escapeJson(f.keys.get(ki))).append('"');
+                    }
+                    sb.append(']');
+                }
+                sb.append("}");
                 if (i + 1 < recordedTicks.size()) {
                     sb.append(",");
                 }
@@ -3256,25 +3629,31 @@ public final class BenchRuntime {
             sb.append("  ]\n");
             sb.append("}\n");
             Files.write(outPath, sb.toString().getBytes(StandardCharsets.UTF_8));
-            System.out.println(
+            diagInfo(
                     "[OneClient-Diag] Wrote recording staging file to "
                             + outPath
                             + " ("
                             + recordedTicks.size()
-                            + " ticks)");
+                            + " ticks, dayTime="
+                            + recordingStartDayTime
+                            + ", weather="
+                            + recordingStartWeather
+                            + ")");
             return true;
         } catch (Throwable err) {
-            System.err.println("[OneClient-Diag] Failed to save recording staging file: " + err);
+            diagErr("[OneClient-Diag] Failed to save recording staging file: " + err);
             return false;
         }
     }
 
     private static void loadReplayRecording() {
         replayTicks.clear();
+        replayStartDayTime = -1L;
+        replayStartWeather = "clear";
         try {
             Path recPath = Paths.get("config", "oneclient_diag_recording.json");
             if (!Files.isRegularFile(recPath)) {
-                System.err.println(
+                diagErr(
                         "[OneClient-Diag] Replay mode requested but config/oneclient_diag_recording.json not found.");
                 return;
             }
@@ -3283,6 +3662,9 @@ public final class BenchRuntime {
             if (ticksIdx < 0) {
                 return;
             }
+            String header = json.substring(0, ticksIdx);
+            replayStartDayTime = matchJsonLongDefault(header, "start_day_time", -1L);
+            replayStartWeather = matchJsonStringDefault(header, "start_weather", "clear");
             int arrStart = json.indexOf('[', ticksIdx);
             int arrEnd = json.lastIndexOf(']');
             if (arrStart < 0 || arrEnd <= arrStart) {
@@ -3302,12 +3684,21 @@ public final class BenchRuntime {
                 int p = matchJsonIntDefault(obj, "p", 0);
                 int f = matchJsonIntDefault(obj, "f", 0);
                 int h = matchJsonIntDefault(obj, "h", 0);
-                replayTicks.add(new TickFrame(t, x, y, z, yaw, pitch, p, f, h));
+                List<String> keys = matchJsonStringArray(obj, "k");
+                replayTicks.add(new TickFrame(t, x, y, z, yaw, pitch, p, f, h, keys));
             }
-            System.out.println(
-                    "[OneClient-Diag] Loaded " + replayTicks.size() + " replay ticks from " + recPath);
+            diagInfo(
+                    "[OneClient-Diag] Loaded "
+                            + replayTicks.size()
+                            + " replay ticks from "
+                            + recPath
+                            + " (dayTime="
+                            + replayStartDayTime
+                            + ", weather="
+                            + replayStartWeather
+                            + ")");
         } catch (Throwable err) {
-            System.err.println("[OneClient-Diag] Failed to load replay recording: " + err);
+            diagErr("[OneClient-Diag] Failed to load replay recording: " + err);
         }
     }
 
@@ -3322,6 +3713,47 @@ public final class BenchRuntime {
         } catch (NumberFormatException ignored) {
             return defVal;
         }
+    }
+
+    private static long matchJsonLongDefault(String obj, String key, long defVal) {
+        Pattern p = Pattern.compile("\"" + Pattern.quote(key) + "\"\\s*:\\s*(-?\\d+)");
+        Matcher m = p.matcher(obj);
+        if (!m.find()) {
+            return defVal;
+        }
+        try {
+            return Long.parseLong(m.group(1));
+        } catch (NumberFormatException ignored) {
+            return defVal;
+        }
+    }
+
+    private static String matchJsonStringDefault(String obj, String key, String defVal) {
+        Pattern p = Pattern.compile("\"" + Pattern.quote(key) + "\"\\s*:\\s*\"([^\\\"]*)\"");
+        Matcher m = p.matcher(obj);
+        if (!m.find()) {
+            return defVal;
+        }
+        return m.group(1);
+    }
+
+    private static List<String> matchJsonStringArray(String obj, String key) {
+        Pattern arrPat = Pattern.compile("\"" + Pattern.quote(key) + "\"\\s*:\\s*\\[([^\\]]*)\\]");
+        Matcher arrMatcher = arrPat.matcher(obj);
+        if (!arrMatcher.find()) {
+            return Collections.emptyList();
+        }
+        String body = arrMatcher.group(1);
+        if (body == null || body.trim().isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<String> out = new ArrayList<>();
+        Pattern itemPat = Pattern.compile("\"((?:\\\\.|[^\\\"\\n])*)\"");
+        Matcher itemMatcher = itemPat.matcher(body);
+        while (itemMatcher.find()) {
+            out.add(itemMatcher.group(1).replace("\\\"", "\"").replace("\\\\", "\\"));
+        }
+        return out.isEmpty() ? Collections.emptyList() : out;
     }
 
     private static double matchJsonDoubleDefault(String obj, String key, double defVal) {

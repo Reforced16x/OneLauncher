@@ -22,6 +22,7 @@ pub const TICK_FLAG_SPRINT: u8 = 1 << 0;
 pub const TICK_FLAG_SNEAK: u8 = 1 << 1;
 pub const TICK_FLAG_SWING: u8 = 1 << 2;
 pub const TICK_FLAG_HUD_HIDDEN: u8 = 1 << 3;
+pub const TICK_FLAG_SCREEN_OPEN: u8 = 1 << 4;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DiagnosticRecordingTick {
@@ -36,12 +37,15 @@ pub struct DiagnosticRecordingTick {
     /// Camera perspective: `0` = First Person, `1` = Third Person Back (F5), `2` = Third Person Front.
     #[serde(rename = "p", default)]
     pub perspective: u8,
-    /// Bitmask of [`TICK_FLAG_SPRINT`], [`TICK_FLAG_SNEAK`], [`TICK_FLAG_SWING`], [`TICK_FLAG_HUD_HIDDEN`].
+    /// Bitmask of [`TICK_FLAG_SPRINT`], [`TICK_FLAG_SNEAK`], [`TICK_FLAG_SWING`], [`TICK_FLAG_HUD_HIDDEN`], [`TICK_FLAG_SCREEN_OPEN`].
     #[serde(rename = "f", default)]
     pub flags: u8,
     /// Active hotbar slot (`0..=8`).
     #[serde(rename = "h", default)]
     pub hotbar: u8,
+    /// Active `KeyMapping` IDs held or clicked on this tick (e.g. `key.attack`, `key.use`, `key.zoomify.zoom`).
+    #[serde(rename = "k", default, skip_serializing_if = "Vec::is_empty")]
+    pub keys: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -54,6 +58,10 @@ pub struct DiagnosticRecording {
     pub world_folder: String,
     #[serde(default)]
     pub mc_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_day_time: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_weather: Option<String>,
     #[serde(default)]
     pub ticks: Vec<DiagnosticRecordingTick>,
 }
@@ -453,6 +461,8 @@ mod tests {
             name: "Village Sprint".to_string(),
             world_folder: "My Test World".to_string(),
             mc_version: String::new(),
+            start_day_time: Some(6000),
+            start_weather: Some("clear".to_string()),
             ticks: (0..45)
                 .map(|t| DiagnosticRecordingTick {
                     tick: t,
@@ -464,6 +474,11 @@ mod tests {
                     perspective: if t > 20 { 1 } else { 0 },
                     flags: TICK_FLAG_SPRINT,
                     hotbar: 0,
+                    keys: if t == 10 {
+                        vec!["key.attack".to_string()]
+                    } else {
+                        Vec::new()
+                    },
                 })
                 .collect(),
         };
