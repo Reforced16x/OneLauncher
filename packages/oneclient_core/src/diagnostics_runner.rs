@@ -2384,7 +2384,7 @@ fn mount_external_files_into_shadow(
 
     let src_config = src_game_dir.join("config");
     if src_config.is_dir() {
-        copy_dir_shallow_and_configs(&src_config, &dst_game_dir.join("config"), 2);
+        copy_dir_shallow_and_configs(&src_config, &dst_game_dir.join("config"), 4);
     }
 
     copy_external_mod_state_dirs(src_game_dir, dst_game_dir);
@@ -2443,7 +2443,7 @@ fn copy_dir_shallow_and_configs(src: &Path, dst: &Path, depth_left: usize) {
     }
 }
 
-const MAX_EXTERNAL_STATE_FILE_BYTES: u64 = 10 * 1024 * 1024;
+const MAX_EXTERNAL_STATE_FILE_BYTES: u64 = 32 * 1024 * 1024;
 const SKIPPED_EXTERNAL_TOP_LEVEL_DIRS: &[&str] = &[
     "saves",
     "logs",
@@ -2489,7 +2489,7 @@ fn copy_external_mod_state_dirs(src_game_dir: &Path, dst_game_dir: &Path) {
         {
             continue;
         }
-        copy_dir_capped(&path, &dst_game_dir.join(entry.file_name()), 2);
+        copy_dir_capped(&path, &dst_game_dir.join(entry.file_name()), 4);
     }
 }
 
@@ -4662,11 +4662,29 @@ mod tests {
         let dst_mods = dst.join("mods");
 
         std::fs::create_dir_all(src.join("SkyclientCosmetics")).unwrap();
+        std::fs::create_dir_all(
+            src.join("OneConfig")
+                .join("profiles")
+                .join("Default Profile")
+                .join("evergreenhud"),
+        )
+        .unwrap();
         std::fs::create_dir_all(src.join("saves").join("MyWorld")).unwrap();
         std::fs::create_dir_all(src.join("logs")).unwrap();
         std::fs::write(src.join("options.txt"), b"fov:1.0\n").unwrap();
         std::fs::write(src.join("optionsof.txt"), b"ofFastMath:true\n").unwrap();
         std::fs::write(src.join("SkyclientCosmetics").join("greeting"), b"2\n").unwrap();
+        let oc_jar = src.join("OneConfig").join("OneConfig (1.8.9-forge).jar");
+        std::fs::write(&oc_jar, vec![0u8; 18 * 1024 * 1024]).unwrap();
+        let oc_huge = src.join("OneConfig").join("oversized.bin");
+        std::fs::write(&oc_huge, vec![0u8; 33 * 1024 * 1024]).unwrap();
+        let oc_nested_cfg = src
+            .join("OneConfig")
+            .join("profiles")
+            .join("Default Profile")
+            .join("evergreenhud")
+            .join("fps.json");
+        std::fs::write(&oc_nested_cfg, b"{}").unwrap();
         std::fs::write(src.join("saves").join("MyWorld").join("level.dat"), b"world").unwrap();
         std::fs::write(src.join("logs").join("latest.log"), b"log").unwrap();
 
@@ -4675,6 +4693,20 @@ mod tests {
         assert!(dst.join("options.txt").is_file());
         assert!(dst.join("optionsof.txt").is_file());
         assert!(dst.join("SkyclientCosmetics").join("greeting").is_file());
+        assert!(
+            dst.join("OneConfig")
+                .join("OneConfig (1.8.9-forge).jar")
+                .is_file()
+        );
+        assert!(
+            dst.join("OneConfig")
+                .join("profiles")
+                .join("Default Profile")
+                .join("evergreenhud")
+                .join("fps.json")
+                .is_file()
+        );
+        assert!(!dst.join("OneConfig").join("oversized.bin").exists());
         assert!(!dst.join("saves").exists());
         assert!(!dst.join("logs").exists());
 

@@ -169,6 +169,15 @@ public final class BenchRuntime {
 
     // Cached reflection handles resolved once for the runtime Minecraft class so CAPTURING ticks
     // incur near-zero overhead and zero per-tick reflection scans.
+    private static volatile boolean hasDirectSnapshot;
+    private static volatile Object directWorld;
+    private static volatile Object directPlayer;
+    private static volatile Object directScreen;
+    private static volatile File directGameDir;
+    private static volatile Object directServer;
+    private static volatile String pendingDirectAutoJoinWorld;
+    private static volatile boolean pendingDirectDismissScreen;
+    private static volatile boolean pendingDirectStop;
     private static volatile Class<?> cachedMcClass;
     private static Field cachedLevelField;
     private static Field cachedPlayerField;
@@ -563,11 +572,91 @@ public final class BenchRuntime {
         }
     }
 
+    /**
+     * Publishes a zero-reflection client snapshot from version-specific mixins (such as Ornithe
+     * 1.8.9 {@code MinecraftOrnithe189BenchMixin}) so {@code BenchRuntime} never has to call {@code
+     * Field.get} on {@code Minecraft}.
+     */
+    public static void updateDirectClientSnapshot(
+            Object mc, Object world, Object player, Object screen, File gameDir, Object server) {
+        if (mc != null) {
+            lastMcRef = mc;
+        }
+        directWorld = world;
+        directPlayer = player;
+        directScreen = screen;
+        if (gameDir != null) {
+            directGameDir = gameDir;
+        }
+        directServer = server;
+        hasDirectSnapshot = true;
+    }
+
+    public static String pollPendingDirectAutoJoinWorld() {
+        String world = pendingDirectAutoJoinWorld;
+        pendingDirectAutoJoinWorld = null;
+        return world;
+    }
+
+    public static boolean pollPendingDirectDismissScreen() {
+        boolean val = pendingDirectDismissScreen;
+        pendingDirectDismissScreen = false;
+        return val;
+    }
+
+    public static boolean pollPendingDirectStop() {
+        boolean val = pendingDirectStop;
+        pendingDirectStop = false;
+        return val;
+    }
+
+    public static void stopPolyPlusLobbyIfPresent(Object mc) {
+        try {
+            ClassLoader cl =
+                    mc != null
+                            ? mc.getClass().getClassLoader()
+                            : BenchRuntime.class.getClassLoader();
+            Class<?> lobbyCls =
+                    Class.forName("org.polyfrost.polyplus.client.lobby.LobbyScene", false, cl);
+            Method stopMethod = lobbyCls.getMethod("stop");
+            stopMethod.invoke(null);
+            System.out.println("[OneClient-Diag] Stopped PolyPlus 3D lobby before world auto-join");
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static boolean isPolyPlusLobbyShowing(Object mc) {
+        try {
+            ClassLoader cl =
+                    mc != null
+                            ? mc.getClass().getClassLoader()
+                            : BenchRuntime.class.getClassLoader();
+            Class<?> lobbyCls =
+                    Class.forName("org.polyfrost.polyplus.client.lobby.LobbyScene", false, cl);
+            Method showingMethod = lobbyCls.getMethod("showing");
+            return Boolean.TRUE.equals(showingMethod.invoke(null));
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     private static boolean isWorldAndPlayerReady(Object mc) {
         try {
-            Object level = cachedLevelField != null ? cachedLevelField.get(mc) : null;
-            Object player = cachedPlayerField != null ? cachedPlayerField.get(mc) : null;
-            return level != null && player != null;
+            Object level =
+                    hasDirectSnapshot
+                            ? directWorld
+                            : (cachedLevelField != null ? cachedLevelField.get(mc) : null);
+            Object player =
+                    hasDirectSnapshot
+                            ? directPlayer
+                            : (cachedPlayerField != null ? cachedPlayerField.get(mc) : null);
+            if (level == null || player == null) {
+                return false;
+            }
+            if (isPolyPlusLobbyShowing(mc)) {
+                return false;
+            }
+            return resolveSingleplayerServer(mc) != null;
         } catch (Throwable ignored) {
             return false;
         }
@@ -597,6 +686,9 @@ public final class BenchRuntime {
     }
 
     private static Object getCurrentScreen(Object mc) {
+        if (hasDirectSnapshot) {
+            return directScreen;
+        }
         try {
             if (cachedGuiField != null) {
                 Object gui = cachedGuiField.get(mc);
@@ -626,6 +718,10 @@ public final class BenchRuntime {
         if (!"PauseScreen".equals(simple)
                 && !"class_433".equals(simple)
                 && !"C_55401126".equals(simple)) {
+            return;
+        }
+        if (hasDirectSnapshot) {
+            pendingDirectDismissScreen = true;
             return;
         }
         try {
@@ -869,15 +965,20 @@ public final class BenchRuntime {
                 || resolveSingleplayerServer(mc) != null) {
             return;
         }
-        if (getCurrentScreen(mc) == null) {
-            return;
-        }
-        if (++autoJoinWaitTicks < 10) {
+        if (++autoJoinWaitTicks < 15) {
             return;
         }
 
         File gameDir = resolveGameDirectory(mc);
         File worldDir = new File(new File(gameDir, "saves"), autoJoinWorld);
+        if (!new File(worldDir, "level.dat").isFile()
+                || !new File(worldDir, BENCHMARK_WORLD_MARKER).isFile()) {
+            File cwdWorldDir = new File(new File(new File("."), "saves"), autoJoinWorld);
+            if (new File(cwdWorldDir, "level.dat").isFile()
+                    && new File(cwdWorldDir, BENCHMARK_WORLD_MARKER).isFile()) {
+                worldDir = cwdWorldDir;
+            }
+        }
         File levelDat = new File(worldDir, "level.dat");
         File marker = new File(worldDir, BENCHMARK_WORLD_MARKER);
         if (!levelDat.isFile() || !marker.isFile()) {
@@ -887,6 +988,15 @@ public final class BenchRuntime {
                         "[OneClient-Diag] Skipping legacy auto-join: marked benchmark world missing at "
                                 + worldDir.getAbsolutePath());
             }
+            return;
+        }
+
+        if (hasDirectSnapshot) {
+            autoJoinAttempted = true;
+            System.out.println(
+                    "[OneClient-Diag] Auto-joining legacy benchmark world (direct Ornithe hook): "
+                            + autoJoinWorld);
+            pendingDirectAutoJoinWorld = autoJoinWorld;
             return;
         }
 
@@ -903,6 +1013,7 @@ public final class BenchRuntime {
             return;
         }
 
+        stopPolyPlusLobbyIfPresent(mc);
         autoJoinAttempted = true;
         System.out.println(
                 "[OneClient-Diag] Auto-joining legacy benchmark world: " + autoJoinWorld);
@@ -1079,6 +1190,9 @@ public final class BenchRuntime {
     }
 
     private static Object resolveSingleplayerServer(Object mc) {
+        if (hasDirectSnapshot) {
+            return directServer;
+        }
         try {
             if (cachedGetServerMethod != null) {
                 Object srv = cachedGetServerMethod.invoke(mc);
@@ -1353,6 +1467,9 @@ public final class BenchRuntime {
     }
 
     private static File resolveGameDirectory(Object mc) {
+        if (hasDirectSnapshot && directGameDir != null) {
+            return directGameDir;
+        }
         if (mc != null && cachedGameDirField != null) {
             try {
                 Object val = cachedGameDirField.get(mc);
@@ -1602,6 +1719,11 @@ public final class BenchRuntime {
                         "oneclient-diag-halt-watchdog");
         watchdog.setDaemon(true);
         watchdog.start();
+
+        if (hasDirectSnapshot) {
+            pendingDirectStop = true;
+            return;
+        }
 
         if (mc != null) {
             Method stopMethod =
@@ -2048,6 +2170,13 @@ public final class BenchRuntime {
 
     private static Field findAccessibleField(Class<?> cls, String... names) {
         for (String name : names) {
+            try {
+                Field pub = cls.getField(name);
+                pub.setAccessible(true);
+                return pub;
+            } catch (NoSuchFieldException ignored) {
+            } catch (Throwable ignored) {
+            }
             Class<?> cur = cls;
             while (cur != null) {
                 try {

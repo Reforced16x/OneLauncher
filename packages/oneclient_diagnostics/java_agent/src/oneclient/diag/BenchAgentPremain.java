@@ -60,7 +60,10 @@ public final class BenchAgentPremain {
 
     private static void runMonitor(Config cfg, Instrumentation inst) {
         try {
-            Object mc = waitForWorldOrBoot(cfg, inst, 60_000L);
+            Object mc = waitForWorldOrBoot(cfg, inst, 150_000L);
+            if (mc != null) {
+                lockForgeLegacyScene(mc);
+            }
             if (cfg.warmupSecs > 0) {
                 Thread.sleep(cfg.warmupSecs * 1000L);
             }
@@ -153,14 +156,19 @@ public final class BenchAgentPremain {
             Config cfg, Instrumentation inst, long maxWaitMs) throws InterruptedException {
         Path latestLog = Paths.get("logs", "latest.log");
         long start = System.currentTimeMillis();
-        long stableFallbackDeadline = start + 25_000L;
+        long stableFallbackDeadline = start + 90_000L;
         long lastOffset = 0L;
         boolean autoJoinAttempted = false;
+        boolean skyClientDismissed = false;
+        int screenReadyPolls = 0;
         Object mc = null;
 
         while (System.currentTimeMillis() - start < maxWaitMs) {
             if (mc == null && inst != null) {
                 mc = resolveMinecraftInstance(inst);
+            }
+            if (!skyClientDismissed && inst != null) {
+                skyClientDismissed = tryDismissSkyClientOverlay(inst);
             }
 
             if (mc != null) {
@@ -175,22 +183,35 @@ public final class BenchAgentPremain {
                 }
 
                 Object screen = readFieldValue(mc, "field_71462_r", "currentScreen");
+                if (screen != null) {
+                    screenReadyPolls++;
+                }
                 if (!autoJoinAttempted
                         && screen != null
+                        && screenReadyPolls >= 3
                         && cfg.autoJoinWorld != null
                         && !cfg.autoJoinWorld.isEmpty()) {
                     File gameDir = resolveGameDir(mc);
                     File worldDir = new File(new File(gameDir, "saves"), cfg.autoJoinWorld);
+                    if (!new File(worldDir, "level.dat").isFile()
+                            || !new File(worldDir, BENCHMARK_WORLD_MARKER).isFile()) {
+                        File cwdWorldDir =
+                                new File(new File(new File("."), "saves"), cfg.autoJoinWorld);
+                        if (new File(cwdWorldDir, "level.dat").isFile()
+                                && new File(cwdWorldDir, BENCHMARK_WORLD_MARKER).isFile()) {
+                            worldDir = cwdWorldDir;
+                        }
+                    }
                     if (new File(worldDir, "level.dat").isFile()
                             && new File(worldDir, BENCHMARK_WORLD_MARKER).isFile()) {
                         autoJoinAttempted = true;
                         tryAutoJoinForgeWorld(mc, cfg.autoJoinWorld);
-                        stableFallbackDeadline = System.currentTimeMillis() + 30_000L;
+                        stableFallbackDeadline = System.currentTimeMillis() + 60_000L;
                     }
                 }
             }
 
-            if (Files.isRegularFile(latestLog)) {
+            if (mc == null && Files.isRegularFile(latestLog)) {
                 try {
                     long len = Files.size(latestLog);
                     if (len < lastOffset) {
@@ -210,8 +231,6 @@ public final class BenchAgentPremain {
                                     new String(buf, StandardCharsets.UTF_8).toLowerCase(Locale.ROOT);
                             if (chunk.contains("logged in")
                                     || chunk.contains("joined game")
-                                    || chunk.contains("preparing start region")
-                                    || chunk.contains("saving chunks")
                                     || chunk.contains("changing view distance")) {
                                 return mc;
                             }
@@ -222,11 +241,167 @@ public final class BenchAgentPremain {
             }
 
             if (mc == null && System.currentTimeMillis() >= stableFallbackDeadline) {
-                return null;
+                if (findLoadedMinecraftClass(inst) != null || isModdedLaunchLoaderPresent(inst)) {
+                    stableFallbackDeadline = System.currentTimeMillis() + 15_000L;
+                } else {
+                    return null;
+                }
             }
             Thread.sleep(500L);
         }
         return mc;
+    }
+
+    private static boolean isModdedLaunchLoaderPresent(Instrumentation inst) {
+        if (inst == null) {
+            return false;
+        }
+        try {
+            Class<?>[] loaded = inst.getAllLoadedClasses();
+            for (int i = 0; i < loaded.length; i++) {
+                Class<?> c = loaded[i];
+                if (c == null) {
+                    continue;
+                }
+                String name = c.getName();
+                if ("net.minecraft.launchwrapper.LaunchClassLoader".equals(name)
+                        || "cpw.mods.modlauncher.Launcher".equals(name)) {
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    private static boolean tryDismissSkyClientOverlay(Instrumentation inst) {
+        if (inst == null) {
+            return false;
+        }
+        try {
+            Class<?>[] loaded = inst.getAllLoadedClasses();
+            for (int i = 0; i < loaded.length; i++) {
+                Class<?> c = loaded[i];
+                if (c != null
+                        && "cc.polyfrost.oneconfig.internal.hacks.ByeSkyClientHack"
+                                .equals(c.getName())) {
+                    Field instField = findAccessibleField(c, "INSTANCE");
+                    Object hack = instField != null ? instField.get(null) : null;
+                    if (hack == null) {
+                        return false;
+                    }
+                    Field dismissedField = findAccessibleField(c, "dismissed");
+                    if (dismissedField != null) {
+                        dismissedField.setBoolean(hack, true);
+                        System.out.println(
+                                "[OneClient-Diag] Dismissed SkyClient migration overlay for automated benchmark");
+                        return true;
+                    }
+                }
+            }
+        } catch (Throwable err) {
+            System.err.println("[OneClient-Diag] Could not dismiss SkyClient overlay: " + err);
+        }
+        return false;
+    }
+
+    private static void lockForgeLegacyScene(Object mc) {
+        final Object server = resolveForgeIntegratedServer(mc);
+        if (server == null) {
+            return;
+        }
+        final String[] commands = {
+            "gamemode creative @a",
+            "gamerule doDaylightCycle false",
+            "time set 6000",
+            "weather clear 6000",
+            "tp @a 0.5 200 0.5 0 15"
+        };
+        final Method sched =
+                findRunnableOneArgMethod(server.getClass(), "func_152344_a", "addScheduledTask");
+        if (sched == null) {
+            return;
+        }
+        Runnable task =
+                new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            Object cmdMgr = null;
+                            Method getCmdMgr =
+                                    findZeroArgMethod(
+                                            server.getClass(), "func_71187_D", "getCommandManager");
+                            if (getCmdMgr != null) {
+                                cmdMgr = getCmdMgr.invoke(server, new Object[0]);
+                            }
+                            if (cmdMgr == null) {
+                                cmdMgr =
+                                        readFieldValue(
+                                                server, "field_71321_q", "commandManager");
+                            }
+                            if (cmdMgr == null) {
+                                return;
+                            }
+                            Method exec =
+                                    findCommandMethod(
+                                            cmdMgr.getClass(),
+                                            server,
+                                            "func_71556_a",
+                                            "executeCommand");
+                            if (exec == null) {
+                                return;
+                            }
+                            for (int i = 0; i < commands.length; i++) {
+                                exec.invoke(cmdMgr, new Object[] {server, commands[i]});
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                };
+        try {
+            sched.invoke(server, new Object[] {task});
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static Object resolveForgeIntegratedServer(Object mc) {
+        try {
+            Method getSrv = findZeroArgMethod(mc.getClass(), "func_71401_C", "getIntegratedServer");
+            if (getSrv != null) {
+                Object srv = getSrv.invoke(mc, new Object[0]);
+                if (srv != null) {
+                    return srv;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return readFieldValue(mc, "field_71437_Z", "theIntegratedServer");
+    }
+
+    private static Method findCommandMethod(
+            Class<?> startCls, Object sender, String... methodNames) {
+        for (int i = 0; i < methodNames.length; i++) {
+            Class<?> cur = startCls;
+            while (cur != null) {
+                Method[] methods = cur.getDeclaredMethods();
+                for (int j = 0; j < methods.length; j++) {
+                    Method m = methods[j];
+                    Class<?>[] pts = m.getParameterTypes();
+                    if (methodNames[i].equals(m.getName())
+                            && pts.length == 2
+                            && pts[0].isInstance(sender)
+                            && pts[1] == String.class) {
+                        try {
+                            m.setAccessible(true);
+                            return m;
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+                cur = cur.getSuperclass();
+            }
+        }
+        return null;
     }
 
     private static Class<?> findLoadedMinecraftClass(Instrumentation inst) {
@@ -422,6 +597,13 @@ public final class BenchAgentPremain {
 
     private static Field findAccessibleField(Class<?> cls, String... names) {
         for (int i = 0; i < names.length; i++) {
+            try {
+                Field pub = cls.getField(names[i]);
+                pub.setAccessible(true);
+                return pub;
+            } catch (NoSuchFieldException ignored) {
+            } catch (Throwable ignored) {
+            }
             Class<?> cur = cls;
             while (cur != null) {
                 try {
