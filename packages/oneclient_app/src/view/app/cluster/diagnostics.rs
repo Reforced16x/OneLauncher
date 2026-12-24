@@ -1612,6 +1612,10 @@ fn render_completed_view(
         }
     }
 
+    let has_url = outcome.is_some();
+    let has_preview = p.rendered_preview.is_some();
+    let has_local_file = p.local_report_path.is_some();
+
     let body = rect()
         .vertical()
         .width(Size::fill())
@@ -1663,6 +1667,49 @@ fn render_completed_view(
                                 .font_weight(FontWeight::MEDIUM)
                                 .color(colors::fg_primary()),
                         )
+                        .into_element()
+                }))
+                .maybe_child((!has_url && (has_preview || has_local_file)).then(|| {
+                    rect()
+                        .horizontal()
+                        .width(Size::fill())
+                        .spacing(8.)
+                        .maybe(has_preview, |el| {
+                            el.child(
+                                Button::new()
+                                    .small()
+                                    .secondary()
+                                    .enabled(!retrying_upload)
+                                    .on_press(on_retry_upload)
+                                    .text(if retrying_upload {
+                                        "Uploading..."
+                                    } else {
+                                        "Retry Upload"
+                                    }),
+                            )
+                            .child(
+                                Button::new()
+                                    .small()
+                                    .secondary()
+                                    .on_press(on_copy_report)
+                                    .child(Icon::new(IconType::Copy01).size(13.))
+                                    .text(if copied_report {
+                                        "Report Copied!"
+                                    } else {
+                                        "Copy Report"
+                                    }),
+                            )
+                        })
+                        .maybe(has_local_file, |el| {
+                            el.child(
+                                Button::new()
+                                    .small()
+                                    .secondary()
+                                    .on_press(on_open_local_file)
+                                    .child(Icon::new(IconType::Folder).size(13.))
+                                    .text("Open File"),
+                            )
+                        })
                         .into_element()
                 })),
         )
@@ -1862,9 +1909,6 @@ fn render_completed_view(
         )
         .into_element();
 
-    let has_url = outcome.is_some();
-    let has_preview = p.rendered_preview.is_some();
-    let has_local_file = p.local_report_path.is_some();
     let footer = rect()
         .horizontal()
         .width(Size::fill())
@@ -1884,39 +1928,6 @@ fn render_completed_view(
                     .on_press(on_open_url)
                     .child(Icon::new(IconType::LinkExternal01).size(14.))
                     .text("Open"),
-            )
-        })
-        .maybe(!has_url && has_preview, |el| {
-            el.child(
-                Button::new()
-                    .secondary()
-                    .enabled(!retrying_upload)
-                    .on_press(on_retry_upload)
-                    .text(if retrying_upload {
-                        "Uploading..."
-                    } else {
-                        "Retry Upload"
-                    }),
-            )
-            .child(
-                Button::new()
-                    .secondary()
-                    .on_press(on_copy_report)
-                    .child(Icon::new(IconType::Copy01).size(14.))
-                    .text(if copied_report {
-                        "Report Copied!"
-                    } else {
-                        "Copy Report"
-                    }),
-            )
-        })
-        .maybe(!has_url && has_local_file, |el| {
-            el.child(
-                Button::new()
-                    .secondary()
-                    .on_press(on_open_local_file)
-                    .child(Icon::new(IconType::Folder).size(14.))
-                    .text("Open File"),
             )
         })
         .child(
