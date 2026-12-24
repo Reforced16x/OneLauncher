@@ -228,6 +228,7 @@ public final class BenchRuntime {
     private static Method cachedSetSprintingMethod;
     private static Method cachedIsShiftKeyDownMethod;
     private static Method cachedSetShiftKeyDownMethod;
+    private static Method cachedCalculateEntityAnimationMethod;
     private static Field cachedSwingingField;
     private static Field cachedSwingTimeField;
     private static Field cachedAttackAnimField;
@@ -3113,6 +3114,9 @@ public final class BenchRuntime {
                                 findZeroArgMethod(cls, "isShiftKeyDown", "method_5715");
                         cachedSetShiftKeyDownMethod =
                                 findBooleanArgMethod(cls, "setShiftKeyDown", "method_5660");
+                        cachedCalculateEntityAnimationMethod =
+                                findBooleanArgMethod(
+                                        cls, "calculateEntityAnimation", "method_29242");
                         cachedSwingingField = findAccessibleField(cls, "swinging", "field_6252");
                         cachedSwingTimeField = findAccessibleField(cls, "swingTime", "field_6279");
                         cachedAttackAnimField =
@@ -3343,6 +3347,9 @@ public final class BenchRuntime {
             writeSelectedHotbarSlot(player, curr.hotbar);
 
             if (applyActions) {
+                if (!teleportJump && cachedCalculateEntityAnimationMethod != null) {
+                    cachedCalculateEntityAnimationMethod.invoke(player, Boolean.FALSE);
+                }
                 if (cachedSetSprintingMethod != null) {
                     cachedSetSprintingMethod.invoke(
                             player, Boolean.valueOf((curr.flags & TICK_FLAG_SPRINT) != 0));
