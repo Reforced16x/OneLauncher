@@ -114,7 +114,6 @@ public final class BenchRuntime {
                                     "key.right",
                                     "key.jump",
                                     "key.sprint",
-                                    "key.sneak",
                                     "key.hotbar.1",
                                     "key.hotbar.2",
                                     "key.hotbar.3",
@@ -3690,15 +3689,18 @@ public final class BenchRuntime {
             clearPendingKeyClicksForScreenClose(mc, curr.keys);
         }
 
-        if (curr.keys.isEmpty() && replayActiveKeys.isEmpty()) {
+        boolean sneakFlag = (curr.flags & TICK_FLAG_SNEAK) != 0;
+        if (curr.keys.isEmpty() && !sneakFlag && replayActiveKeys.isEmpty()) {
             return;
         }
         Object[] mappings = resolveKeyMappingsArray(mc);
         if (mappings == null || mappings.length == 0) {
             return;
         }
-        Set<String> targetKeys =
-                curr.keys.isEmpty() ? Collections.emptySet() : new LinkedHashSet<>(curr.keys);
+        Set<String> targetKeys = new LinkedHashSet<>(curr.keys);
+        if (sneakFlag) {
+            targetKeys.add("key.sneak");
+        }
         for (Object km : mappings) {
             if (km == null) {
                 continue;
