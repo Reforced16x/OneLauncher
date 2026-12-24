@@ -11,6 +11,7 @@ import oneclient.diag.BenchRuntime;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
@@ -51,36 +52,74 @@ public abstract class MinecraftOrnithe189BenchMixin {
     @Shadow(remap = false)
     public abstract void m_12353564();
 
+    @Unique
+    private long oneclient$lastTickHookNs;
+
+    @Unique
+    private long oneclient$lastFallbackTickNs;
+
+    @Unique
+    private boolean oneclient$renderFrameSeen;
+
+    @Unique
+    private void oneclient$publishAndTick() {
+        try {
+            BenchRuntime.updateDirectClientSnapshot(
+                    this,
+                    this.f_26407825,
+                    this.f_28396371,
+                    this.f_70816363,
+                    this.f_25803373,
+                    this.m_37046522());
+            BenchRuntime.onClientTick(this);
+        } catch (Throwable err) {
+            BenchRuntime.reportMixinError("Ornithe189.tick", err);
+        }
+    }
+
+    @Unique
+    private void oneclient$drainDirectActions() {
+        try {
+            String joinFolder = BenchRuntime.pollPendingDirectAutoJoinWorld();
+            if (joinFolder != null) {
+                BenchRuntime.stopPolyPlusLobbyIfPresent(this);
+                try {
+                    this.m_16362034(joinFolder, joinFolder, null);
+                } catch (Throwable err) {
+                    BenchRuntime.reportMixinError("Ornithe189.autoJoin", err);
+                }
+            }
+            if (BenchRuntime.pollPendingDirectDismissScreen()) {
+                this.m_52715402(null);
+            }
+            if (BenchRuntime.pollPendingDirectStop()) {
+                this.m_12353564();
+            }
+        } catch (Throwable err) {
+            BenchRuntime.reportMixinError("Ornithe189.action", err);
+        }
+    }
+
     @Inject(method = "m_97212553()V", at = @At("TAIL"), remap = false, require = 0)
     private void oneclient$onOrnithe189RenderFrame(CallbackInfo ci) {
+        this.oneclient$renderFrameSeen = true;
         BenchRuntime.onRenderFrame(0L);
+        long now = System.nanoTime();
+        if (this.oneclient$lastTickHookNs == 0L
+                || (now - this.oneclient$lastTickHookNs >= 100_000_000L
+                        && now - this.oneclient$lastFallbackTickNs >= 50_000_000L)) {
+            this.oneclient$lastFallbackTickNs = now;
+            this.oneclient$publishAndTick();
+        }
+        this.oneclient$drainDirectActions();
     }
 
     @Inject(method = "m_67975642()V", at = @At("HEAD"), remap = false, require = 0)
     private void oneclient$onOrnithe189ClientTick(CallbackInfo ci) {
-        BenchRuntime.updateDirectClientSnapshot(
-                this,
-                this.f_26407825,
-                this.f_28396371,
-                this.f_70816363,
-                this.f_25803373,
-                this.m_37046522());
-        BenchRuntime.onClientTick(this);
-
-        String joinFolder = BenchRuntime.pollPendingDirectAutoJoinWorld();
-        if (joinFolder != null) {
-            BenchRuntime.stopPolyPlusLobbyIfPresent(this);
-            try {
-                this.m_16362034(joinFolder, joinFolder, null);
-            } catch (Throwable err) {
-                System.err.println("[OneClient-Diag] Direct Ornithe auto-join failed: " + err);
-            }
-        }
-        if (BenchRuntime.pollPendingDirectDismissScreen()) {
-            this.m_52715402(null);
-        }
-        if (BenchRuntime.pollPendingDirectStop()) {
-            this.m_12353564();
+        this.oneclient$lastTickHookNs = System.nanoTime();
+        this.oneclient$publishAndTick();
+        if (!this.oneclient$renderFrameSeen) {
+            this.oneclient$drainDirectActions();
         }
     }
 }

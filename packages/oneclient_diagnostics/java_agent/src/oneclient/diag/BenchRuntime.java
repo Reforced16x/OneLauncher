@@ -37,6 +37,13 @@ public final class BenchRuntime {
     private static volatile boolean initialized;
     private static volatile boolean active;
     private static volatile boolean tickHookConfirmed;
+    private static volatile long clientTickCount;
+    private static volatile long renderFrameCount;
+    private static int tickErrorLogCount;
+    private static volatile boolean log4jInitAttempted;
+    private static volatile Object log4jLogger;
+    private static volatile Method log4jInfoMethod;
+    private static volatile Method log4jWarnMethod;
     private static volatile String passId = "unknown";
     private static volatile String mode = "legacy";
     private static volatile String mcVersion = "";
@@ -74,6 +81,8 @@ public final class BenchRuntime {
     private static boolean autoJoinAttempted;
     private static boolean autoJoinMissingWorldLogged;
     private static boolean autoJoinMissingMethodLogged;
+    private static boolean autoJoinSkipReasonLogged;
+    private static boolean autoJoinLazyReloadDone;
     private static int autoJoinWaitTicks;
     private static long lastTotalGcMs = -1L;
     private static long maxGcTickDeltaMs;
@@ -200,6 +209,131 @@ public final class BenchRuntime {
 
     private BenchRuntime() {}
 
+    private static void diagInfo(String msg) {
+        try {
+            System.out.println(msg);
+            System.out.flush();
+        } catch (Throwable ignored) {
+        }
+        logToLog4j(false, msg);
+    }
+
+    private static void diagErr(String msg) {
+        try {
+            System.err.println(msg);
+            System.err.flush();
+        } catch (Throwable ignored) {
+        }
+        logToLog4j(true, msg);
+    }
+
+    public static void reportMixinError(String tag, Throwable err) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("[OneClient-Diag] Mixin error (").append(tag).append("): ").append(err);
+        if (err != null) {
+            StackTraceElement[] st = err.getStackTrace();
+            int limit = Math.min(6, st.length);
+            for (int i = 0; i < limit; i++) {
+                sb.append("\n  at ").append(st[i]);
+            }
+        }
+        diagErr(sb.toString());
+    }
+
+    private static void logToLog4j(boolean warn, String msg) {
+        try {
+            if (!log4jInitAttempted) {
+                log4jInitAttempted = true;
+                ClassLoader cl =
+                        lastMcRef != null
+                                ? lastMcRef.getClass().getClassLoader()
+                                : BenchRuntime.class.getClassLoader();
+                Class<?> logManagerCls =
+                        Class.forName("org.apache.logging.log4j.LogManager", false, cl);
+                Method getLogger = logManagerCls.getMethod("getLogger", String.class);
+                Object logger = getLogger.invoke(null, "OneClient-Diag");
+                if (logger != null) {
+                    log4jInfoMethod = logger.getClass().getMethod("info", String.class);
+                    log4jWarnMethod = logger.getClass().getMethod("warn", String.class);
+                    log4jLogger = logger;
+                }
+            }
+            Object logger = log4jLogger;
+            Method m = warn ? log4jWarnMethod : log4jInfoMethod;
+            if (logger != null && m != null) {
+                m.invoke(logger, msg);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static String formatDiagnosticSnapshot(Object mc) {
+        Object world = null;
+        Object player = null;
+        Object screen = null;
+        Object server = null;
+        File gameDir = null;
+        try {
+            world =
+                    hasDirectSnapshot
+                            ? directWorld
+                            : (cachedLevelField != null && mc != null
+                                    ? cachedLevelField.get(mc)
+                                    : null);
+        } catch (Throwable ignored) {
+        }
+        try {
+            player =
+                    hasDirectSnapshot
+                            ? directPlayer
+                            : (cachedPlayerField != null && mc != null
+                                    ? cachedPlayerField.get(mc)
+                                    : null);
+        } catch (Throwable ignored) {
+        }
+        try {
+            screen = mc != null ? getCurrentScreen(mc) : directScreen;
+        } catch (Throwable ignored) {
+        }
+        try {
+            server = mc != null ? resolveSingleplayerServer(mc) : directServer;
+        } catch (Throwable ignored) {
+        }
+        try {
+            gameDir = resolveGameDirectory(mc);
+        } catch (Throwable ignored) {
+        }
+        boolean polyLobby = false;
+        try {
+            polyLobby = isPolyPlusLobbyShowing(mc);
+        } catch (Throwable ignored) {
+        }
+        return "ticks="
+                + clientTickCount
+                + " frames="
+                + renderFrameCount
+                + " waitTicks="
+                + autoJoinWaitTicks
+                + " stage="
+                + stage
+                + " hasDirect="
+                + hasDirectSnapshot
+                + " autoJoin="
+                + (autoJoinWorld == null || autoJoinWorld.isEmpty() ? "<empty>" : autoJoinWorld)
+                + " world="
+                + (world != null)
+                + " player="
+                + (player != null)
+                + " server="
+                + (server != null)
+                + " screen="
+                + (screen != null ? screen.getClass().getName() : "null")
+                + " gameDir="
+                + (gameDir != null ? gameDir.getAbsolutePath() : "null")
+                + " polyPlusLobby="
+                + polyLobby;
+    }
+
     public static synchronized void init(boolean fromJavaAgent) {
         if (initialized) {
             return;
@@ -210,7 +344,7 @@ public final class BenchRuntime {
             return;
         }
         if (isRecordMode()) {
-            System.out.println(
+            diagInfo(
                     "[OneClient-Diag] Recording mode active (mc="
                             + mcVersion
                             + "). Join a singleplayer world and run /diag rec.");
@@ -225,7 +359,7 @@ public final class BenchRuntime {
             }
         }
 
-        System.out.println(
+        diagInfo(
                 "[OneClient-Diag] Benchmark harness active mode="
                         + mode
                         + " pass="
@@ -235,7 +369,11 @@ public final class BenchRuntime {
                         + "s duration="
                         + durationSecs
                         + "s replayTicks="
-                        + replayTicks.size());
+                        + replayTicks.size()
+                        + " autoJoin="
+                        + (autoJoinWorld == null || autoJoinWorld.isEmpty()
+                                ? "<empty>"
+                                : autoJoinWorld));
 
         ClassLoader cl = BenchRuntime.class.getClassLoader();
         boolean hasOfficialMc =
@@ -344,6 +482,7 @@ public final class BenchRuntime {
     }
 
     public static void onRenderFrame(long frameTimeNs) {
+        renderFrameCount++;
         if (!active || stage != Stage.CAPTURING) {
             lastFrameWallNs = -1L;
             return;
@@ -371,151 +510,165 @@ public final class BenchRuntime {
     }
 
     public static void onClientTick(Object mc) {
-        if (!isActive() || mc == null) {
-            return;
-        }
-        lastMcRef = mc;
-        if (!tickHookConfirmed) {
-            tickHookConfirmed = true;
-            System.out.println(
-                    "[OneClient-Diag] Client tick hook active (" + mc.getClass().getName() + ")");
-        }
-        ensureMcReflectionInitialized(mc);
-
-        if (isRecordMode()) {
-            handleRecordModeTick(mc);
-            return;
-        }
-
-        if (!isWorldAndPlayerReady(mc)) {
-            if (stage == Stage.WARMUP
-                    || stage == Stage.STARTING_SPARK
-                    || stage == Stage.CAPTURING) {
-                stage = Stage.WAITING_FOR_WORLD;
+        try {
+            if (!isActive() || mc == null) {
+                return;
             }
-            tryAutoJoinLegacyWorld(mc);
-            tryAutoBypassConfirmationScreen(mc);
-            return;
-        }
+            lastMcRef = mc;
+            clientTickCount++;
+            ensureMcReflectionInitialized(mc);
+            if (!tickHookConfirmed) {
+                tickHookConfirmed = true;
+                diagInfo(
+                        "[OneClient-Diag] Client tick hook active ("
+                                + mc.getClass().getName()
+                                + ") "
+                                + formatDiagnosticSnapshot(mc));
+            }
 
-        if (stage != Stage.WAITING_FOR_WORLD) {
-            disablePauseOnLostFocus(mc);
-            dismissPauseScreenIfOpen(mc);
-        }
+            if (isRecordMode()) {
+                handleRecordModeTick(mc);
+                return;
+            }
 
-        long now = System.nanoTime();
-        switch (stage) {
-            case WAITING_FOR_WORLD:
-                if (!isBenchmarkWorld(mc)) {
-                    if (!otherWorldReported) {
-                        otherWorldReported = true;
-                        System.err.println(
-                                "[OneClient-Diag] Not in the benchmark world; open '"
-                                        + BENCHMARK_WORLD_FOLDER
-                                        + "' to start the capture");
+            if (!isWorldAndPlayerReady(mc)) {
+                if (stage == Stage.WARMUP
+                        || stage == Stage.STARTING_SPARK
+                        || stage == Stage.CAPTURING) {
+                    stage = Stage.WAITING_FOR_WORLD;
+                }
+                tryAutoJoinLegacyWorld(mc);
+                tryAutoBypassConfirmationScreen(mc);
+                return;
+            }
+
+            if (stage != Stage.WAITING_FOR_WORLD) {
+                disablePauseOnLostFocus(mc);
+                dismissPauseScreenIfOpen(mc);
+            }
+
+            long now = System.nanoTime();
+            switch (stage) {
+                case WAITING_FOR_WORLD:
+                    if (!isBenchmarkWorld(mc)) {
+                        if (!otherWorldReported) {
+                            otherWorldReported = true;
+                            diagErr(
+                                    "[OneClient-Diag] Not in the benchmark world (levelId="
+                                            + resolveActiveWorldFolder(mc)
+                                            + "); open '"
+                                            + BENCHMARK_WORLD_FOLDER
+                                            + "' to start the capture");
+                        }
+                        return;
                     }
-                    return;
-                }
-                ensureWindowFullscreen(mc);
-                if (isReplayMode() && !replayTicks.isEmpty()) {
-                    lockSceneForReplay(mc);
-                    applyReplayTick(mc, replayTicks.get(0), false);
-                } else {
-                    lockScene(mc);
-                }
-                stage = Stage.WARMUP;
-                stageStartNs = now;
-                System.out.println(
-                        "[OneClient-Diag] Benchmark world entered for pass="
-                                + passId
-                                + "; warming up for "
-                                + warmupSecs
-                                + "s");
-                break;
-
-            case WARMUP:
-                if (isReplayMode() && !replayTicks.isEmpty()) {
-                    applyReplayTick(mc, replayTicks.get(0), false);
-                }
-                if (now - stageStartNs >= warmupSecs * 1_000_000_000L) {
-                    sparkStarted = tryDispatchSparkCommand(mc, "spark profiler start --thread *");
-                    if (sparkStarted) {
-                        stage = Stage.STARTING_SPARK;
-                        stageStartNs = now;
+                    ensureWindowFullscreen(mc);
+                    if (isReplayMode() && !replayTicks.isEmpty()) {
+                        lockSceneForReplay(mc);
+                        applyReplayTick(mc, replayTicks.get(0), false);
                     } else {
+                        lockScene(mc);
+                    }
+                    stage = Stage.WARMUP;
+                    stageStartNs = now;
+                    diagInfo(
+                            "[OneClient-Diag] Benchmark world entered for pass="
+                                    + passId
+                                    + "; warming up for "
+                                    + warmupSecs
+                                    + "s");
+                    break;
+
+                case WARMUP:
+                    if (isReplayMode() && !replayTicks.isEmpty()) {
+                        applyReplayTick(mc, replayTicks.get(0), false);
+                    }
+                    if (now - stageStartNs >= warmupSecs * 1_000_000_000L) {
+                        sparkStarted =
+                                tryDispatchSparkCommand(mc, "spark profiler start --thread *");
+                        if (sparkStarted) {
+                            stage = Stage.STARTING_SPARK;
+                            stageStartNs = now;
+                        } else {
+                            beginCaptureStage(now);
+                        }
+                    }
+                    break;
+
+                case STARTING_SPARK:
+                    if (isReplayMode() && !replayTicks.isEmpty()) {
+                        applyReplayTick(mc, replayTicks.get(0), false);
+                    }
+                    if (now - stageStartNs >= 250_000_000L) {
                         beginCaptureStage(now);
                     }
-                }
-                break;
+                    break;
 
-            case STARTING_SPARK:
-                if (isReplayMode() && !replayTicks.isEmpty()) {
-                    applyReplayTick(mc, replayTicks.get(0), false);
-                }
-                if (now - stageStartNs >= 250_000_000L) {
-                    beginCaptureStage(now);
-                }
-                break;
+                case CAPTURING:
+                    sampleTickMetrics(mc);
+                    boolean replayFinished = false;
+                    if (isReplayMode() && !replayTicks.isEmpty()) {
+                        if (replayTickIndex < replayTicks.size()) {
+                            TickFrame curr = replayTicks.get(replayTickIndex);
+                            replayPrevFrame = replayCurrFrame != null ? replayCurrFrame : curr;
+                            replayCurrFrame = curr;
+                            replayLastTickNs = now;
+                            applyReplayTick(mc, curr, true);
+                            replayTickIndex++;
+                        }
+                        if (replayTickIndex >= replayTicks.size()) {
+                            replayFinished = true;
+                        }
+                    }
+                    if (replayFinished || now - stageStartNs >= durationSecs * 1_000_000_000L) {
+                        double elapsedSecs = (now - stageStartNs) / 1_000_000_000.0;
+                        writeTelemetryFile(mc, elapsedSecs);
+                        if (sparkStarted) {
+                            sparkLogStartOffset = getLatestLogSize(mc);
+                            lastSparkPollNs = now;
+                            sparkUrlSeenNs = -1L;
+                            tryDispatchSparkCommand(mc, "spark profiler stop");
+                            stage = Stage.WAITING_FOR_SPARK_UPLOAD;
+                            stageStartNs = now;
+                            diagInfo(
+                                    "[OneClient-Diag] Capture complete; waiting up to 20s for Spark upload before exit...");
+                        } else {
+                            triggerCleanStop(mc);
+                        }
+                    }
+                    break;
 
-            case CAPTURING:
-                sampleTickMetrics(mc);
-                boolean replayFinished = false;
-                if (isReplayMode() && !replayTicks.isEmpty()) {
-                    if (replayTickIndex < replayTicks.size()) {
-                        TickFrame curr = replayTicks.get(replayTickIndex);
-                        replayPrevFrame = replayCurrFrame != null ? replayCurrFrame : curr;
-                        replayCurrFrame = curr;
-                        replayLastTickNs = now;
-                        applyReplayTick(mc, curr, true);
-                        replayTickIndex++;
+                case WAITING_FOR_SPARK_UPLOAD:
+                    if (sparkUrlSeenNs > 0L) {
+                        if (now - sparkUrlSeenNs >= 500_000_000L) {
+                            tryDispatchSparkCommand(mc, "spark profiler cancel");
+                            triggerCleanStop(mc);
+                        }
+                        break;
                     }
-                    if (replayTickIndex >= replayTicks.size()) {
-                        replayFinished = true;
-                    }
-                }
-                if (replayFinished || now - stageStartNs >= durationSecs * 1_000_000_000L) {
-                    double elapsedSecs = (now - stageStartNs) / 1_000_000_000.0;
-                    writeTelemetryFile(mc, elapsedSecs);
-                    if (sparkStarted) {
-                        sparkLogStartOffset = getLatestLogSize(mc);
+                    if (now - lastSparkPollNs >= 250_000_000L) {
                         lastSparkPollNs = now;
-                        sparkUrlSeenNs = -1L;
-                        tryDispatchSparkCommand(mc, "spark profiler stop");
-                        stage = Stage.WAITING_FOR_SPARK_UPLOAD;
-                        stageStartNs = now;
-                        System.out.println(
-                                "[OneClient-Diag] Capture complete; waiting up to 20s for Spark upload before exit...");
-                    } else {
-                        triggerCleanStop(mc);
+                        if (hasNewSparkUploadUrl(mc, sparkLogStartOffset)) {
+                            sparkUrlSeenNs = now;
+                            diagInfo(
+                                    "[OneClient-Diag] Detected Spark upload URL; stopping after 500ms settle window...");
+                            break;
+                        }
                     }
-                }
-                break;
-
-            case WAITING_FOR_SPARK_UPLOAD:
-                if (sparkUrlSeenNs > 0L) {
-                    if (now - sparkUrlSeenNs >= 500_000_000L) {
+                    if (now - stageStartNs >= 20_000_000_000L) {
                         tryDispatchSparkCommand(mc, "spark profiler cancel");
                         triggerCleanStop(mc);
                     }
                     break;
-                }
-                if (now - lastSparkPollNs >= 250_000_000L) {
-                    lastSparkPollNs = now;
-                    if (hasNewSparkUploadUrl(mc, sparkLogStartOffset)) {
-                        sparkUrlSeenNs = now;
-                        System.out.println(
-                                "[OneClient-Diag] Detected Spark upload URL; stopping after 500ms settle window...");
-                        break;
-                    }
-                }
-                if (now - stageStartNs >= 20_000_000_000L) {
-                    tryDispatchSparkCommand(mc, "spark profiler cancel");
-                    triggerCleanStop(mc);
-                }
-                break;
 
-            case STOPPING:
-                break;
+                case STOPPING:
+                    break;
+            }
+        } catch (Throwable err) {
+            if (tickErrorLogCount < 3) {
+                tickErrorLogCount++;
+                reportMixinError("onClientTick#" + tickErrorLogCount, err);
+            }
         }
     }
 
@@ -528,47 +681,63 @@ public final class BenchRuntime {
             if (cachedMcClass == cls) {
                 return;
             }
-            cachedLevelField = findAccessibleField(cls, "level", "field_1687", "f_26407825");
-            cachedPlayerField = findAccessibleField(cls, "player", "field_1724", "f_28396371");
-            cachedOptionsField = findAccessibleField(cls, "options", "field_1690", "f_58088711");
-            if (cachedOptionsField != null) {
-                try {
-                    Object opts = cachedOptionsField.get(mc);
-                    if (opts != null) {
-                        cachedPauseOnLostFocusField =
-                                findAccessibleField(
-                                        opts.getClass(),
-                                        "pauseOnLostFocus",
-                                        "field_1837",
-                                        "f_30564865");
+            try {
+                cachedOptionsField = findAccessibleField(cls, "options", "field_1690", "f_58088711");
+                if (cachedOptionsField != null) {
+                    try {
+                        Object opts = cachedOptionsField.get(mc);
+                        if (opts != null) {
+                            cachedPauseOnLostFocusField =
+                                    findAccessibleField(
+                                            opts.getClass(),
+                                            "pauseOnLostFocus",
+                                            "field_1837",
+                                            "f_30564865");
+                        }
+                    } catch (Throwable ignored) {
                     }
-                } catch (Throwable ignored) {
                 }
-            }
 
-            cachedGuiField = findAccessibleField(cls, "gui");
-            if (cachedGuiField != null) {
-                try {
-                    Object gui = cachedGuiField.get(mc);
-                    if (gui != null) {
-                        cachedGuiScreenMethod = findZeroArgMethod(gui.getClass(), "screen");
-                        cachedGuiSetScreenMethod = findOneArgMethod(gui.getClass(), "setScreen");
+                // Direct @Shadow bridges (such as Ornithe 1.8.9 MinecraftOrnithe189BenchMixin)
+                // already supply level/player/screen/gameDir/server, so skip reflective scans on
+                // heavily-mixed Minecraft classes.
+                if (!hasDirectSnapshot) {
+                    cachedLevelField =
+                            findAccessibleField(cls, "level", "field_1687", "f_26407825");
+                    cachedPlayerField =
+                            findAccessibleField(cls, "player", "field_1724", "f_28396371");
+
+                    cachedGuiField = findAccessibleField(cls, "gui");
+                    if (cachedGuiField != null) {
+                        try {
+                            Object gui = cachedGuiField.get(mc);
+                            if (gui != null) {
+                                cachedGuiScreenMethod =
+                                        findZeroArgMethod(gui.getClass(), "screen");
+                                cachedGuiSetScreenMethod =
+                                        findOneArgMethod(gui.getClass(), "setScreen");
+                            }
+                        } catch (Throwable ignored) {
+                        }
                     }
-                } catch (Throwable ignored) {
+                    cachedDirectScreenField =
+                            findAccessibleField(cls, "screen", "field_1755", "f_70816363");
+                    cachedDirectSetScreenMethod =
+                            findOneArgMethod(cls, "setScreen", "method_1507", "m_52715402");
+                    cachedGameDirField =
+                            findAccessibleField(cls, "gameDirectory", "field_1697", "f_25803373");
+                    cachedGetServerMethod =
+                            findZeroArgMethod(
+                                    cls, "getSingleplayerServer", "method_1576", "m_37046522");
+                    cachedServerField =
+                            findAccessibleField(
+                                    cls, "singleplayerServer", "field_1766", "f_54883745");
                 }
+            } catch (Throwable err) {
+                diagErr("[OneClient-Diag] Reflection init warning: " + err);
+            } finally {
+                cachedMcClass = cls;
             }
-            cachedDirectScreenField =
-                    findAccessibleField(cls, "screen", "field_1755", "f_70816363");
-            cachedDirectSetScreenMethod =
-                    findOneArgMethod(cls, "setScreen", "method_1507", "m_52715402");
-            cachedGameDirField =
-                    findAccessibleField(cls, "gameDirectory", "field_1697", "f_25803373");
-            cachedGetServerMethod =
-                    findZeroArgMethod(cls, "getSingleplayerServer", "method_1576", "m_37046522");
-            cachedServerField =
-                    findAccessibleField(cls, "singleplayerServer", "field_1766", "f_54883745");
-
-            cachedMcClass = cls;
         }
     }
 
@@ -620,7 +789,7 @@ public final class BenchRuntime {
                     Class.forName("org.polyfrost.polyplus.client.lobby.LobbyScene", false, cl);
             Method stopMethod = lobbyCls.getMethod("stop");
             stopMethod.invoke(null);
-            System.out.println("[OneClient-Diag] Stopped PolyPlus 3D lobby before world auto-join");
+            diagInfo("[OneClient-Diag] Stopped PolyPlus 3D lobby before world auto-join");
         } catch (Throwable ignored) {
         }
     }
@@ -759,7 +928,7 @@ public final class BenchRuntime {
         replayLastTickNs = nowNs;
         replayPrevFrame = null;
         replayCurrFrame = null;
-        System.out.println(
+        diagInfo(
                 "[OneClient-Diag] Started "
                         + durationSecs
                         + "s capture for pass="
@@ -789,7 +958,7 @@ public final class BenchRuntime {
                     @SuppressWarnings({"rawtypes", "unchecked"})
                     Object exclusive = Enum.valueOf(modeEnum, "EXCLUSIVE");
                     fsMgrClass.getMethod("setFullscreenMode", modeEnum).invoke(mgr, exclusive);
-                    System.out.println(
+                    diagInfo(
                             "[OneClient-Diag] Enforced CWB FullscreenMode.EXCLUSIVE in-game");
                 }
             }
@@ -802,7 +971,7 @@ public final class BenchRuntime {
                 Object isFs = invokeZeroArgAny(window, "isFullscreen", "method_4498");
                 if (Boolean.FALSE.equals(isFs)) {
                     invokeZeroArgAny(window, "toggleFullScreen", "method_4500");
-                    System.out.println("[OneClient-Diag] Enforced Window.toggleFullScreen() in-game");
+                    diagInfo("[OneClient-Diag] Enforced Window.toggleFullScreen() in-game");
                 }
             }
         } catch (Throwable ignored) {
@@ -812,7 +981,7 @@ public final class BenchRuntime {
             Field fsField = findAccessibleField(mc.getClass(), "f_96101654");
             if (fsField != null && Boolean.FALSE.equals(fsField.get(mc))) {
                 invokeZeroArgAny(mc, "m_87006267");
-                System.out.println("[OneClient-Diag] Enforced 1.8.9 toggleFullscreen() in-game");
+                diagInfo("[OneClient-Diag] Enforced 1.8.9 toggleFullscreen() in-game");
             }
         } catch (Throwable ignored) {
         }
@@ -833,15 +1002,18 @@ public final class BenchRuntime {
             } catch (Throwable ignored) {
             }
         }
-        for (Method m : mc.getClass().getMethods()) {
-            if (m.getParameterCount() == 0
-                    && (m.getReturnType().getName().endsWith("Window")
-                            || m.getReturnType().getName().endsWith("class_1041"))) {
-                try {
-                    return m.invoke(mc);
-                } catch (Throwable ignored) {
+        try {
+            for (Method m : mc.getClass().getMethods()) {
+                if (m.getParameterCount() == 0
+                        && (m.getReturnType().getName().endsWith("Window")
+                                || m.getReturnType().getName().endsWith("class_1041"))) {
+                    try {
+                        return m.invoke(mc);
+                    } catch (Throwable ignored) {
+                    }
                 }
             }
+        } catch (Throwable ignored) {
         }
         return null;
     }
@@ -958,33 +1130,97 @@ public final class BenchRuntime {
         return false;
     }
 
+    private static File resolveMarkedBenchmarkWorldDir(Object mc, String folderName) {
+        File gameDir = resolveGameDirectory(mc);
+        File worldDir = new File(new File(gameDir, "saves"), folderName);
+        if (new File(worldDir, "level.dat").isFile()
+                && new File(worldDir, BENCHMARK_WORLD_MARKER).isFile()) {
+            return worldDir;
+        }
+        File cwdWorldDir = new File(new File(new File("."), "saves"), folderName);
+        if (new File(cwdWorldDir, "level.dat").isFile()
+                && new File(cwdWorldDir, BENCHMARK_WORLD_MARKER).isFile()) {
+            return cwdWorldDir;
+        }
+        return worldDir;
+    }
+
+    private static void reloadAutoJoinConfigLazily(Object mc) {
+        if (autoJoinLazyReloadDone) {
+            return;
+        }
+        autoJoinLazyReloadDone = true;
+        try {
+            String propAutoJoin = System.getProperty("oneclient.diag.autoJoinWorld", "");
+            if (propAutoJoin != null && !propAutoJoin.trim().isEmpty()) {
+                autoJoinWorld = propAutoJoin.trim();
+                return;
+            }
+        } catch (Throwable ignored) {
+        }
+        File[] candidates = {
+            new File(new File(resolveGameDirectory(mc), "config"), "oneclient_diag_autojoin.json"),
+            new File(new File(".", "config"), "oneclient_diag_autojoin.json")
+        };
+        for (File candidate : candidates) {
+            try {
+                Path p = candidate.toPath();
+                if (Files.isRegularFile(p)) {
+                    String json = new String(Files.readAllBytes(p), StandardCharsets.UTF_8);
+                    String wf = matchJsonString(json, "world_folder");
+                    if (wf != null && !wf.trim().isEmpty()) {
+                        autoJoinWorld = wf.trim();
+                        diagInfo(
+                                "[OneClient-Diag] Lazily loaded autoJoinWorld="
+                                        + autoJoinWorld
+                                        + " from "
+                                        + candidate.getAbsolutePath());
+                        return;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
     private static void tryAutoJoinLegacyWorld(Object mc) {
-        if (autoJoinAttempted
-                || autoJoinWorld == null
-                || autoJoinWorld.isEmpty()
-                || resolveSingleplayerServer(mc) != null) {
+        if (autoJoinAttempted) {
+            return;
+        }
+        if (autoJoinWorld == null || autoJoinWorld.isEmpty()) {
+            reloadAutoJoinConfigLazily(mc);
+            if (autoJoinWorld == null || autoJoinWorld.isEmpty()) {
+                if (!autoJoinSkipReasonLogged) {
+                    autoJoinSkipReasonLogged = true;
+                    diagErr(
+                            "[OneClient-Diag] Skipping legacy auto-join: autoJoinWorld is empty ("
+                                    + formatDiagnosticSnapshot(mc)
+                                    + ")");
+                }
+                return;
+            }
+        }
+        if (resolveSingleplayerServer(mc) != null) {
+            if (!autoJoinSkipReasonLogged) {
+                autoJoinSkipReasonLogged = true;
+                diagInfo(
+                        "[OneClient-Diag] Skipping legacy auto-join: singleplayer server already active ("
+                                + formatDiagnosticSnapshot(mc)
+                                + ")");
+            }
             return;
         }
         if (++autoJoinWaitTicks < 15) {
             return;
         }
 
-        File gameDir = resolveGameDirectory(mc);
-        File worldDir = new File(new File(gameDir, "saves"), autoJoinWorld);
-        if (!new File(worldDir, "level.dat").isFile()
-                || !new File(worldDir, BENCHMARK_WORLD_MARKER).isFile()) {
-            File cwdWorldDir = new File(new File(new File("."), "saves"), autoJoinWorld);
-            if (new File(cwdWorldDir, "level.dat").isFile()
-                    && new File(cwdWorldDir, BENCHMARK_WORLD_MARKER).isFile()) {
-                worldDir = cwdWorldDir;
-            }
-        }
+        File worldDir = resolveMarkedBenchmarkWorldDir(mc, autoJoinWorld);
         File levelDat = new File(worldDir, "level.dat");
         File marker = new File(worldDir, BENCHMARK_WORLD_MARKER);
         if (!levelDat.isFile() || !marker.isFile()) {
             if (!autoJoinMissingWorldLogged) {
                 autoJoinMissingWorldLogged = true;
-                System.err.println(
+                diagErr(
                         "[OneClient-Diag] Skipping legacy auto-join: marked benchmark world missing at "
                                 + worldDir.getAbsolutePath());
             }
@@ -993,7 +1229,7 @@ public final class BenchRuntime {
 
         if (hasDirectSnapshot) {
             autoJoinAttempted = true;
-            System.out.println(
+            diagInfo(
                     "[OneClient-Diag] Auto-joining legacy benchmark world (direct Ornithe hook): "
                             + autoJoinWorld);
             pendingDirectAutoJoinWorld = autoJoinWorld;
@@ -1006,7 +1242,7 @@ public final class BenchRuntime {
         if (launchMethod == null) {
             if (!autoJoinMissingMethodLogged) {
                 autoJoinMissingMethodLogged = true;
-                System.err.println(
+                diagErr(
                         "[OneClient-Diag] Skipping legacy auto-join: launchIntegratedServer not found on "
                                 + mc.getClass().getName());
             }
@@ -1015,12 +1251,11 @@ public final class BenchRuntime {
 
         stopPolyPlusLobbyIfPresent(mc);
         autoJoinAttempted = true;
-        System.out.println(
-                "[OneClient-Diag] Auto-joining legacy benchmark world: " + autoJoinWorld);
+        diagInfo("[OneClient-Diag] Auto-joining legacy benchmark world: " + autoJoinWorld);
         try {
             launchMethod.invoke(mc, autoJoinWorld, autoJoinWorld, null);
         } catch (Throwable err) {
-            System.err.println("[OneClient-Diag] Legacy world auto-join failed: " + err);
+            diagErr("[OneClient-Diag] Legacy world auto-join failed: " + err);
         }
     }
 
@@ -1029,18 +1264,21 @@ public final class BenchRuntime {
         for (String methodName : methodNames) {
             Class<?> cls = startCls;
             while (cls != null) {
-                for (Method m : cls.getDeclaredMethods()) {
-                    Class<?>[] pts = m.getParameterTypes();
-                    if (methodName.equals(m.getName())
-                            && pts.length == 3
-                            && pts[0] == String.class
-                            && pts[1] == String.class) {
-                        try {
-                            m.setAccessible(true);
-                            return m;
-                        } catch (Throwable ignored) {
+                try {
+                    for (Method m : cls.getDeclaredMethods()) {
+                        Class<?>[] pts = m.getParameterTypes();
+                        if (methodName.equals(m.getName())
+                                && pts.length == 3
+                                && pts[0] == String.class
+                                && pts[1] == String.class) {
+                            try {
+                                m.setAccessible(true);
+                                return m;
+                            } catch (Throwable ignored) {
+                            }
                         }
                     }
+                } catch (Throwable ignored) {
                 }
                 cls = cls.getSuperclass();
             }
@@ -1052,19 +1290,28 @@ public final class BenchRuntime {
         for (String methodName : methodNames) {
             Class<?> cls = startCls;
             while (cls != null) {
-                for (Method m : cls.getDeclaredMethods()) {
-                    Class<?>[] pts = m.getParameterTypes();
-                    if (methodName.equals(m.getName())
-                            && pts.length == 1
-                            && pts[0] == Runnable.class) {
-                        try {
-                            m.setAccessible(true);
-                            return m;
-                        } catch (Throwable ignored) {
+                try {
+                    for (Method m : cls.getDeclaredMethods()) {
+                        Class<?>[] pts = m.getParameterTypes();
+                        if (methodName.equals(m.getName())
+                                && pts.length == 1
+                                && pts[0] == Runnable.class) {
+                            try {
+                                m.setAccessible(true);
+                                return m;
+                            } catch (Throwable ignored) {
+                            }
                         }
                     }
+                } catch (Throwable ignored) {
                 }
                 cls = cls.getSuperclass();
+            }
+            try {
+                Method pub = startCls.getMethod(methodName, Runnable.class);
+                pub.setAccessible(true);
+                return pub;
+            } catch (Throwable ignored) {
             }
         }
         return null;
@@ -1272,7 +1519,12 @@ public final class BenchRuntime {
                             .resolve("saves")
                             .resolve(BENCHMARK_WORLD_FOLDER)
                             .resolve(BENCHMARK_WORLD_MARKER);
-            return Files.isRegularFile(marker);
+            if (Files.isRegularFile(marker)) {
+                return true;
+            }
+            Path cwdMarker =
+                    Paths.get("saves", BENCHMARK_WORLD_FOLDER, BENCHMARK_WORLD_MARKER);
+            return Files.isRegularFile(cwdMarker);
         } catch (Throwable ignored) {
             return false;
         }
@@ -1603,7 +1855,7 @@ public final class BenchRuntime {
             sb.append("}\n");
 
             Files.write(outPath, sb.toString().getBytes(StandardCharsets.UTF_8));
-            System.out.println(
+            diagInfo(
                     "[OneClient-Diag] Wrote telemetry to "
                             + outPath
                             + " (avgFps="
@@ -1626,7 +1878,7 @@ public final class BenchRuntime {
                             + f3Lines.size()
                             + ")");
         } catch (Throwable err) {
-            System.err.println("[OneClient-Diag] Failed to write telemetry file: " + err);
+            diagErr("[OneClient-Diag] Failed to write telemetry file: " + err);
         }
     }
 
@@ -1703,14 +1955,14 @@ public final class BenchRuntime {
             return;
         }
         stage = Stage.STOPPING;
-        System.out.println("[OneClient-Diag] Auto-closing Minecraft after pass=" + passId);
+        diagInfo("[OneClient-Diag] Auto-closing Minecraft after pass=" + passId);
 
         Thread watchdog =
                 new Thread(
                         () -> {
                             try {
                                 Thread.sleep(15_000L);
-                                System.out.println(
+                                diagInfo(
                                         "[OneClient-Diag] Forcing clean JVM exit after timeout.");
                                 Runtime.getRuntime().halt(0);
                             } catch (InterruptedException ignored) {
@@ -1750,9 +2002,26 @@ public final class BenchRuntime {
                 new Thread(
                         () -> {
                             try {
-                                Thread.sleep(75_000L);
+                                Thread.sleep(5_000L);
+                                if (stage == Stage.WAITING_FOR_WORLD && !autoJoinAttempted) {
+                                    diagInfo(
+                                            "[OneClient-Diag] Auto-join heartbeat (5s): "
+                                                    + formatDiagnosticSnapshot(lastMcRef));
+                                }
+
+                                Thread.sleep(3_000L);
+                                tryWatchdogScheduledAutoJoin();
+
+                                Thread.sleep(4_000L);
+                                if (stage == Stage.WAITING_FOR_WORLD && !autoJoinAttempted) {
+                                    diagInfo(
+                                            "[OneClient-Diag] Auto-join heartbeat (12s): "
+                                                    + formatDiagnosticSnapshot(lastMcRef));
+                                }
+
+                                Thread.sleep(63_000L);
                                 if (!tickHookConfirmed && stage == Stage.WAITING_FOR_WORLD) {
-                                    System.out.println(
+                                    diagInfo(
                                             "[OneClient-Diag] No client tick hook observed after 75s; activating fallback timer.");
                                     startLegacyTimingFallbackThread();
                                 }
@@ -1762,6 +2031,88 @@ public final class BenchRuntime {
                         "oneclient-diag-hook-verifier");
         verifier.setDaemon(true);
         verifier.start();
+    }
+
+    private static void tryWatchdogScheduledAutoJoin() {
+        try {
+            Object mc = lastMcRef;
+            if (stage != Stage.WAITING_FOR_WORLD
+                    || autoJoinAttempted
+                    || mc == null
+                    || (clientTickCount > 1L && autoJoinWaitTicks >= 15)) {
+                return;
+            }
+            if (autoJoinWorld == null || autoJoinWorld.isEmpty()) {
+                reloadAutoJoinConfigLazily(mc);
+            }
+            if (autoJoinWorld == null || autoJoinWorld.isEmpty()) {
+                return;
+            }
+            if (resolveSingleplayerServer(mc) != null) {
+                return;
+            }
+            File worldDir = resolveMarkedBenchmarkWorldDir(mc, autoJoinWorld);
+            if (!new File(worldDir, "level.dat").isFile()
+                    || !new File(worldDir, BENCHMARK_WORLD_MARKER).isFile()) {
+                diagErr(
+                        "[OneClient-Diag] Watchdog auto-join (8s) skipped: marked world missing at "
+                                + worldDir.getAbsolutePath());
+                return;
+            }
+            if (hasDirectSnapshot && renderFrameCount > 0L) {
+                autoJoinAttempted = true;
+                diagInfo(
+                        "[OneClient-Diag] Watchdog auto-join (8s) queuing direct Ornithe join for "
+                                + autoJoinWorld
+                                + " ("
+                                + formatDiagnosticSnapshot(mc)
+                                + ")");
+                pendingDirectAutoJoinWorld = autoJoinWorld;
+                return;
+            }
+            Method scheduleMethod =
+                    findRunnableOneArgMethod(mc.getClass(), "m_78135006", "addScheduledTask");
+            if (scheduleMethod == null) {
+                diagErr(
+                        "[OneClient-Diag] Watchdog auto-join (8s): addScheduledTask not found on "
+                                + mc.getClass().getName());
+                return;
+            }
+            Method launchMethod =
+                    findLegacyLaunchIntegratedServerMethod(
+                            mc.getClass(), "m_16362034", "launchIntegratedServer", "func_71371_a");
+            if (launchMethod == null) {
+                diagErr(
+                        "[OneClient-Diag] Watchdog auto-join (8s): launchIntegratedServer not found on "
+                                + mc.getClass().getName());
+                return;
+            }
+            final String targetWorld = autoJoinWorld;
+            final Object targetMc = mc;
+            final Method targetLaunch = launchMethod;
+            autoJoinAttempted = true;
+            diagInfo(
+                    "[OneClient-Diag] Watchdog auto-join (8s) scheduling Client-thread join for "
+                            + targetWorld
+                            + " ("
+                            + formatDiagnosticSnapshot(mc)
+                            + ")");
+            scheduleMethod.invoke(
+                    targetMc,
+                    (Runnable)
+                            () -> {
+                                try {
+                                    stopPolyPlusLobbyIfPresent(targetMc);
+                                    targetLaunch.invoke(targetMc, targetWorld, targetWorld, null);
+                                } catch (Throwable err) {
+                                    diagErr(
+                                            "[OneClient-Diag] Watchdog scheduled auto-join failed: "
+                                                    + err);
+                                }
+                            });
+        } catch (Throwable err) {
+            diagErr("[OneClient-Diag] Watchdog auto-join error: " + err);
+        }
     }
 
     private static synchronized void startLegacyTimingFallbackThread() {
@@ -1941,15 +2292,18 @@ public final class BenchRuntime {
             } catch (Throwable ignored) {
             }
         }
-        for (Method m : mc.getClass().getMethods()) {
-            if (m.getParameterCount() == 0
-                    && (m.getReturnType().getName().contains("DebugScreenOverlay")
-                            || m.getReturnType().getName().endsWith("class_340"))) {
-                try {
-                    return m.invoke(mc);
-                } catch (Throwable ignored) {
+        try {
+            for (Method m : mc.getClass().getMethods()) {
+                if (m.getParameterCount() == 0
+                        && (m.getReturnType().getName().contains("DebugScreenOverlay")
+                                || m.getReturnType().getName().endsWith("class_340"))) {
+                    try {
+                        return m.invoke(mc);
+                    } catch (Throwable ignored) {
+                    }
                 }
             }
+        } catch (Throwable ignored) {
         }
         return null;
     }
@@ -2129,14 +2483,17 @@ public final class BenchRuntime {
         for (String methodName : methodNames) {
             Class<?> cls = startCls;
             while (cls != null) {
-                for (Method m : cls.getDeclaredMethods()) {
-                    if (methodName.equals(m.getName()) && m.getParameterCount() == 1) {
-                        try {
-                            m.setAccessible(true);
-                            return m;
-                        } catch (Throwable ignored) {
+                try {
+                    for (Method m : cls.getDeclaredMethods()) {
+                        if (methodName.equals(m.getName()) && m.getParameterCount() == 1) {
+                            try {
+                                m.setAccessible(true);
+                                return m;
+                            } catch (Throwable ignored) {
+                            }
                         }
                     }
+                } catch (Throwable ignored) {
                 }
                 cls = cls.getSuperclass();
             }
@@ -2149,7 +2506,26 @@ public final class BenchRuntime {
         for (String methodName : methodNames) {
             Class<?> cls = startCls;
             while (cls != null) {
-                for (Method m : cls.getDeclaredMethods()) {
+                try {
+                    for (Method m : cls.getDeclaredMethods()) {
+                        Class<?>[] pts = m.getParameterTypes();
+                        if (methodName.equals(m.getName())
+                                && pts.length == 2
+                                && pts[0].isInstance(sourceStack)
+                                && pts[1] == String.class) {
+                            try {
+                                m.setAccessible(true);
+                                return m;
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+                cls = cls.getSuperclass();
+            }
+            try {
+                for (Method m : startCls.getMethods()) {
                     Class<?>[] pts = m.getParameterTypes();
                     if (methodName.equals(m.getName())
                             && pts.length == 2
@@ -2162,7 +2538,7 @@ public final class BenchRuntime {
                         }
                     }
                 }
-                cls = cls.getSuperclass();
+            } catch (Throwable ignored) {
             }
         }
         return null;
@@ -2996,19 +3372,22 @@ public final class BenchRuntime {
         for (String methodName : methodNames) {
             Class<?> cls = startCls;
             while (cls != null) {
-                for (Method m : cls.getDeclaredMethods()) {
-                    Class<?>[] pts = m.getParameterTypes();
-                    if (methodName.equals(m.getName())
-                            && pts.length == 3
-                            && pts[0] == double.class
-                            && pts[1] == double.class
-                            && pts[2] == double.class) {
-                        try {
-                            m.setAccessible(true);
-                            return m;
-                        } catch (Throwable ignored) {
+                try {
+                    for (Method m : cls.getDeclaredMethods()) {
+                        Class<?>[] pts = m.getParameterTypes();
+                        if (methodName.equals(m.getName())
+                                && pts.length == 3
+                                && pts[0] == double.class
+                                && pts[1] == double.class
+                                && pts[2] == double.class) {
+                            try {
+                                m.setAccessible(true);
+                                return m;
+                            } catch (Throwable ignored) {
+                            }
                         }
                     }
+                } catch (Throwable ignored) {
                 }
                 cls = cls.getSuperclass();
             }
@@ -3020,17 +3399,20 @@ public final class BenchRuntime {
         for (String methodName : methodNames) {
             Class<?> cls = startCls;
             while (cls != null) {
-                for (Method m : cls.getDeclaredMethods()) {
-                    Class<?>[] pts = m.getParameterTypes();
-                    if (methodName.equals(m.getName())
-                            && pts.length == 1
-                            && pts[0] == float.class) {
-                        try {
-                            m.setAccessible(true);
-                            return m;
-                        } catch (Throwable ignored) {
+                try {
+                    for (Method m : cls.getDeclaredMethods()) {
+                        Class<?>[] pts = m.getParameterTypes();
+                        if (methodName.equals(m.getName())
+                                && pts.length == 1
+                                && pts[0] == float.class) {
+                            try {
+                                m.setAccessible(true);
+                                return m;
+                            } catch (Throwable ignored) {
+                            }
                         }
                     }
+                } catch (Throwable ignored) {
                 }
                 cls = cls.getSuperclass();
             }
@@ -3042,17 +3424,20 @@ public final class BenchRuntime {
         for (String methodName : methodNames) {
             Class<?> cls = startCls;
             while (cls != null) {
-                for (Method m : cls.getDeclaredMethods()) {
-                    Class<?>[] pts = m.getParameterTypes();
-                    if (methodName.equals(m.getName())
-                            && pts.length == 1
-                            && pts[0] == boolean.class) {
-                        try {
-                            m.setAccessible(true);
-                            return m;
-                        } catch (Throwable ignored) {
+                try {
+                    for (Method m : cls.getDeclaredMethods()) {
+                        Class<?>[] pts = m.getParameterTypes();
+                        if (methodName.equals(m.getName())
+                                && pts.length == 1
+                                && pts[0] == boolean.class) {
+                            try {
+                                m.setAccessible(true);
+                                return m;
+                            } catch (Throwable ignored) {
+                            }
                         }
                     }
+                } catch (Throwable ignored) {
                 }
                 cls = cls.getSuperclass();
             }
@@ -3064,17 +3449,20 @@ public final class BenchRuntime {
         for (String methodName : methodNames) {
             Class<?> cls = startCls;
             while (cls != null) {
-                for (Method m : cls.getDeclaredMethods()) {
-                    Class<?>[] pts = m.getParameterTypes();
-                    if (methodName.equals(m.getName())
-                            && pts.length == 1
-                            && pts[0] == int.class) {
-                        try {
-                            m.setAccessible(true);
-                            return m;
-                        } catch (Throwable ignored) {
+                try {
+                    for (Method m : cls.getDeclaredMethods()) {
+                        Class<?>[] pts = m.getParameterTypes();
+                        if (methodName.equals(m.getName())
+                                && pts.length == 1
+                                && pts[0] == int.class) {
+                            try {
+                                m.setAccessible(true);
+                                return m;
+                            } catch (Throwable ignored) {
+                            }
                         }
                     }
+                } catch (Throwable ignored) {
                 }
                 cls = cls.getSuperclass();
             }
