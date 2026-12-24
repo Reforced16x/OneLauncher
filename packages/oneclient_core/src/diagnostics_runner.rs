@@ -32,9 +32,9 @@ use oneclient_diagnostics::{
 };
 use oneclient_events::Signal;
 use serde::{Deserialize, Serialize};
-use sysinfo::{
-    CpuRefreshKind, MemoryRefreshKind, Pid, ProcessRefreshKind, ProcessesToUpdate, RefreshKind, System,
-};
+#[cfg(not(windows))]
+use sysinfo::CpuRefreshKind;
+use sysinfo::{MemoryRefreshKind, Pid, ProcessRefreshKind, ProcessesToUpdate, RefreshKind, System};
 use tokio::sync::watch;
 
 use crate::clusters::Cluster;
@@ -2923,6 +2923,67 @@ struct HostPassMetrics {
     min_available_ram_mb: Option<u64>,
 }
 
+#[cfg(windows)]
+mod win32_cpu {
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct FileTime {
+        low_date_time: u32,
+        high_date_time: u32,
+    }
+
+    impl FileTime {
+        fn as_u64(self) -> u64 {
+            (u64::from(self.high_date_time) << 32) | u64::from(self.low_date_time)
+        }
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetSystemTimes(
+            idle_time: *mut FileTime,
+            kernel_time: *mut FileTime,
+            user_time: *mut FileTime,
+        ) -> i32;
+    }
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(super) struct Win32CpuTimes {
+        pub(super) idle: u64,
+        pub(super) kernel: u64,
+        pub(super) user: u64,
+    }
+
+    pub(super) fn query_system_times() -> Option<Win32CpuTimes> {
+        let mut idle = FileTime::default();
+        let mut kernel = FileTime::default();
+        let mut user = FileTime::default();
+        let ok = unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) };
+        if ok != 0 {
+            Some(Win32CpuTimes {
+                idle: idle.as_u64(),
+                kernel: kernel.as_u64(),
+                user: user.as_u64(),
+            })
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn cpu_usage_pct(prev: Win32CpuTimes, curr: Win32CpuTimes) -> Option<f32> {
+        let d_idle = curr.idle.saturating_sub(prev.idle);
+        let d_kernel = curr.kernel.saturating_sub(prev.kernel);
+        let d_user = curr.user.saturating_sub(prev.user);
+        // On Windows, `kernel_time` includes `idle_time`.
+        let total = d_kernel.saturating_add(d_user);
+        if total == 0 {
+            return None;
+        }
+        let busy = total.saturating_sub(d_idle);
+        Some(((busy as f64 / total as f64) * 100.0).clamp(0.0, 100.0) as f32)
+    }
+}
+
 struct HostPassSampler {
     system: System,
     java_pid: Option<u32>,
@@ -2931,10 +2992,17 @@ struct HostPassSampler {
     cpu_samples: u32,
     cpu_peak: f32,
     min_available_ram_mb: Option<u64>,
+    #[cfg(windows)]
+    prev_win32_cpu: Option<win32_cpu::Win32CpuTimes>,
 }
 
 impl HostPassSampler {
     fn new() -> Self {
+        #[cfg(windows)]
+        let system = System::new_with_specifics(
+            RefreshKind::nothing().with_memory(MemoryRefreshKind::nothing().with_ram()),
+        );
+        #[cfg(not(windows))]
         let system = System::new_with_specifics(
             RefreshKind::nothing()
                 .with_cpu(CpuRefreshKind::nothing().with_cpu_usage())
@@ -2948,6 +3016,8 @@ impl HostPassSampler {
             cpu_samples: 0,
             cpu_peak: 0.0,
             min_available_ram_mb: None,
+            #[cfg(windows)]
+            prev_win32_cpu: win32_cpu::query_system_times(),
         }
     }
 
@@ -2968,17 +3038,37 @@ impl HostPassSampler {
                 .map(|p| p.memory() / (1024 * 1024));
             self.peak_process_rss_mb = self.peak_process_rss_mb.max(rss_mb);
         }
-        self.system.refresh_cpu_usage();
+        #[cfg(windows)]
+        let cpu = match (self.prev_win32_cpu, win32_cpu::query_system_times()) {
+            (Some(prev), Some(curr)) => {
+                self.prev_win32_cpu = Some(curr);
+                win32_cpu::cpu_usage_pct(prev, curr)
+            }
+            (None, Some(curr)) => {
+                self.prev_win32_cpu = Some(curr);
+                None
+            }
+            _ => {
+                self.system.refresh_cpu_usage();
+                Some(self.system.global_cpu_usage())
+            }
+        };
+        #[cfg(not(windows))]
+        let cpu = {
+            self.system.refresh_cpu_usage();
+            Some(self.system.global_cpu_usage())
+        };
         self.system
             .refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram());
-        let cpu = self.system.global_cpu_usage();
         let avail_mb = self.system.available_memory() / (1024 * 1024);
-        self.record_sample(cpu, avail_mb);
+        self.record_optional_cpu_sample(cpu, avail_mb);
     }
 
-    fn record_sample(&mut self, cpu_pct: f32, available_ram_mb: u64) {
-        if cpu_pct.is_finite() {
-            let clamped = cpu_pct.clamp(0.0, 100.0);
+    fn record_optional_cpu_sample(&mut self, cpu_pct: Option<f32>, available_ram_mb: u64) {
+        if let Some(pct) = cpu_pct
+            && pct.is_finite()
+        {
+            let clamped = pct.clamp(0.0, 100.0);
             self.cpu_sum += f64::from(clamped);
             self.cpu_samples = self.cpu_samples.saturating_add(1);
             if clamped > self.cpu_peak {
@@ -2989,6 +3079,11 @@ impl HostPassSampler {
             Some(prev) => prev.min(available_ram_mb),
             None => available_ram_mb,
         });
+    }
+
+    #[cfg(test)]
+    fn record_sample(&mut self, cpu_pct: f32, available_ram_mb: u64) {
+        self.record_optional_cpu_sample(Some(cpu_pct), available_ram_mb);
     }
 
     fn finish(self) -> HostPassMetrics {
@@ -4530,6 +4625,47 @@ mod tests {
         assert!((metrics.cpu_avg_pct.unwrap() - 60.0).abs() < 0.01);
         assert!((metrics.cpu_peak_pct.unwrap() - 80.0).abs() < 0.01);
         assert_eq!(metrics.min_available_ram_mb, Some(3900));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win32_cpu_delta_and_live_query_work() {
+        use win32_cpu::{Win32CpuTimes, cpu_usage_pct, query_system_times};
+
+        let base = Win32CpuTimes {
+            idle: 1000,
+            kernel: 2000,
+            user: 1000,
+        };
+        // total = 2000 (kernel +1000, user +1000), idle = +1500 -> busy = 500 -> 25%
+        let q = Win32CpuTimes {
+            idle: 2500,
+            kernel: 3000,
+            user: 2000,
+        };
+        assert!((cpu_usage_pct(base, q).unwrap() - 25.0).abs() < 0.01);
+
+        // total = 1000, idle = 0 -> 100%
+        let full = Win32CpuTimes {
+            idle: 1000,
+            kernel: 2500,
+            user: 1500,
+        };
+        assert!((cpu_usage_pct(base, full).unwrap() - 100.0).abs() < 0.01);
+
+        // total = 1000, idle = 1000 -> 0%
+        let idle = Win32CpuTimes {
+            idle: 2000,
+            kernel: 3000,
+            user: 1000,
+        };
+        assert!((cpu_usage_pct(base, idle).unwrap() - 0.0).abs() < 0.01);
+
+        // zero delta -> None
+        assert_eq!(cpu_usage_pct(base, base), None);
+
+        // Live Win32 query succeeds on Windows.
+        assert!(query_system_times().is_some());
     }
 
     #[test]

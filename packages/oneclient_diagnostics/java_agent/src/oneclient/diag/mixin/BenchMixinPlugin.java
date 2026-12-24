@@ -88,7 +88,9 @@ public class BenchMixinPlugin implements IMixinConfigPlugin {
     @Override
     public boolean shouldApplyMixin(String targetClassName, String mixinClassName) {
         ensureModeResolved();
-        if (mixinClassName.endsWith("MinecraftOrnithe189BenchMixin")) {
+        if (mixinClassName.endsWith("Ornithe189BenchMixin")
+                || mixinClassName.endsWith("Ornithe189Accessor")
+                || mixinClassName.endsWith("Ornithe189Invoker")) {
             return isOrnithe189;
         }
         if (mixinClassName.endsWith("MinecraftBenchMixin")) {

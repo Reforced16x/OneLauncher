@@ -25,6 +25,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Executor;
+import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -184,6 +185,7 @@ public final class BenchRuntime {
     private static volatile Object directScreen;
     private static volatile File directGameDir;
     private static volatile Object directServer;
+    private static volatile Supplier<List<String>> directF3LinesSupplier;
     private static volatile String pendingDirectAutoJoinWorld;
     private static volatile boolean pendingDirectDismissScreen;
     private static volatile boolean pendingDirectStop;
@@ -761,6 +763,10 @@ public final class BenchRuntime {
         }
         directServer = server;
         hasDirectSnapshot = true;
+    }
+
+    public static void setDirectF3LinesSupplier(Supplier<List<String>> supplier) {
+        directF3LinesSupplier = supplier;
     }
 
     public static String pollPendingDirectAutoJoinWorld() {
@@ -1566,114 +1572,89 @@ public final class BenchRuntime {
             if (server == null) {
                 return false;
             }
+            Runnable task = () -> executeServerCommandOnServerThread(server, command, isSparkCmd);
             if (server instanceof Executor) {
-                ((Executor) server)
-                        .execute(
-                                () -> {
-                                    try {
-                                        Object commands =
-                                                invokeZeroArgAny(
-                                                        server, "getCommands", "method_3734");
-                                        Object sourceStack =
-                                                invokeZeroArgAny(
-                                                        server,
-                                                        "createCommandSourceStack",
-                                                        "method_3739");
-                                        if (commands == null || sourceStack == null) {
-                                            if (isSparkCmd) {
-                                                diagErr(
-                                                        "[OneClient-Diag] Spark command failed: commands="
-                                                                + (commands != null)
-                                                                + " sourceStack="
-                                                                + (sourceStack != null));
-                                            }
-                                            return;
-                                        }
-                                        Method perform =
-                                                findCommandMethod(
-                                                        commands.getClass(),
-                                                        sourceStack,
-                                                        "performPrefixedCommand",
-                                                        "method_44252",
-                                                        "performCommand",
-                                                        "method_9249");
-                                        if (perform != null) {
-                                            perform.invoke(commands, sourceStack, command);
-                                        } else if (isSparkCmd) {
-                                            diagErr(
-                                                    "[OneClient-Diag] Spark command failed: perform method not found on "
-                                                            + commands.getClass().getName());
-                                        }
-                                    } catch (Throwable err) {
-                                        if (isSparkCmd) {
-                                            diagErr(
-                                                    "[OneClient-Diag] Spark command threw: "
-                                                            + err);
-                                        }
-                                    }
-                                });
-                return true;
-            } else {
-                Method addScheduledTask =
-                        findRunnableOneArgMethod(server.getClass(), "m_78135006");
-                if (addScheduledTask == null) {
-                    if (isSparkCmd) {
-                        diagErr(
-                                "[OneClient-Diag] Spark command failed: addScheduledTask (m_78135006) not found on "
-                                        + server.getClass().getName());
-                    }
-                    return false;
-                }
-                Runnable task =
-                        () -> {
-                            try {
-                                Object cmdMgr = invokeZeroArgAny(server, "m_27636421");
-                                if (cmdMgr == null) {
-                                    Field f =
-                                            findAccessibleField(server.getClass(), "f_64434672");
-                                    if (f != null) {
-                                        cmdMgr = f.get(server);
-                                    }
-                                }
-                                if (cmdMgr == null) {
-                                    if (isSparkCmd) {
-                                        diagErr(
-                                                "[OneClient-Diag] Spark command failed: command manager (m_27636421/f_64434672) is null on "
-                                                        + server.getClass().getName());
-                                    }
-                                    return;
-                                }
-                                Method execMethod =
-                                        findCommandMethod(
-                                                cmdMgr.getClass(), server, "m_64252524");
-                                if (execMethod != null) {
-                                    Object res = execMethod.invoke(cmdMgr, server, command);
-                                    if (isSparkCmd
-                                            && res instanceof Integer
-                                            && ((Integer) res).intValue() == 0) {
-                                        diagErr(
-                                                "[OneClient-Diag] Spark command returned 0 matches: "
-                                                        + command);
-                                    }
-                                } else if (isSparkCmd) {
-                                    diagErr(
-                                            "[OneClient-Diag] Spark command failed: execute method (m_64252524) not found on "
-                                                    + cmdMgr.getClass().getName());
-                                }
-                            } catch (Throwable err) {
-                                if (isSparkCmd) {
-                                    diagErr("[OneClient-Diag] Spark command threw: " + err);
-                                }
-                            }
-                        };
-                addScheduledTask.invoke(server, task);
+                ((Executor) server).execute(task);
                 return true;
             }
+            Method addScheduledTask = findRunnableOneArgMethod(server.getClass(), "m_78135006");
+            if (addScheduledTask == null) {
+                if (isSparkCmd) {
+                    diagErr(
+                            "[OneClient-Diag] Spark command failed: addScheduledTask (m_78135006) not found on "
+                                    + server.getClass().getName());
+                }
+                return false;
+            }
+            addScheduledTask.invoke(server, task);
+            return true;
         } catch (Throwable err) {
             if (isSparkCmd) {
                 diagErr("[OneClient-Diag] Spark command dispatch error: " + err);
             }
             return false;
+        }
+    }
+
+    private static void executeServerCommandOnServerThread(
+            Object server, String command, boolean isSparkCmd) {
+        try {
+            // 1. Modern MC (1.16+): Brigadier Commands + CommandSourceStack.
+            // Note: Ornithe 1.8.9 `osl-executors` mixes `Executor` onto `MinecraftServer`, so
+            // scheduling via `Executor` does NOT imply modern `getCommands`/`createCommandSourceStack` exist.
+            Object commands = invokeZeroArgAny(server, "getCommands", "method_3734");
+            Object sourceStack =
+                    invokeZeroArgAny(server, "createCommandSourceStack", "method_3739");
+            if (commands != null && sourceStack != null) {
+                Method perform =
+                        findCommandMethod(
+                                commands.getClass(),
+                                sourceStack,
+                                "performPrefixedCommand",
+                                "method_44252",
+                                "performCommand",
+                                "method_9249");
+                if (perform != null) {
+                    perform.invoke(commands, sourceStack, command);
+                } else if (isSparkCmd) {
+                    diagErr(
+                            "[OneClient-Diag] Spark command failed: perform method not found on "
+                                    + commands.getClass().getName());
+                }
+                return;
+            }
+
+            // 2. Legacy MC (incl. Ornithe 1.8.9): CommandHandler (m_27636421/f_64434672 + m_64252524).
+            Object cmdMgr = invokeZeroArgAny(server, "m_27636421");
+            if (cmdMgr == null) {
+                Field f = findAccessibleField(server.getClass(), "f_64434672");
+                if (f != null) {
+                    cmdMgr = f.get(server);
+                }
+            }
+            if (cmdMgr == null) {
+                if (isSparkCmd) {
+                    diagErr(
+                            "[OneClient-Diag] Spark command failed: modern commands/sourceStack absent and legacy command manager (m_27636421/f_64434672) is null on "
+                                    + server.getClass().getName());
+                }
+                return;
+            }
+            Method execMethod = findCommandMethod(cmdMgr.getClass(), server, "m_64252524");
+            if (execMethod != null) {
+                Object res = execMethod.invoke(cmdMgr, server, command);
+                if (isSparkCmd && res instanceof Integer && ((Integer) res).intValue() == 0) {
+                    diagErr("[OneClient-Diag] Spark command returned 0 matches: " + command);
+                }
+            } else if (isSparkCmd) {
+                diagErr(
+                        "[OneClient-Diag] Spark command failed: execute method (m_64252524) not found on "
+                                + cmdMgr.getClass().getName());
+            }
+        } catch (Throwable err) {
+            if (isSparkCmd) {
+                diagErr("[OneClient-Diag] Spark command threw: " + err);
+            }
         }
     }
 
@@ -2240,27 +2221,39 @@ public final class BenchRuntime {
             Object mc, Double avgFps, Double msptAvg) {
         Set<String> collected = new LinkedHashSet<>();
 
-        try {
-            Object overlay = resolveDebugOverlay(mc);
-            if (overlay != null) {
-                // Attempt 1: MC 1.20 - 1.21.10 DebugScreenOverlay / DebugHud & 1.8.9 Ornithe list getters
-                appendStringCollection(
-                        collected, invokeZeroArgAny(overlay, "getDebugInfo"));
-                appendStringCollection(
-                        collected,
-                        invokeZeroArgAny(overlay, "getGameInformation", "method_1835", "m_05947706"));
-                appendStringCollection(
-                        collected,
-                        invokeZeroArgAny(
-                                overlay, "getSystemInformation", "method_1839", "m_06346766"));
-
-                // Attempt 2: MC 1.21.11 (Intermediary) & MC 26.x (Unobfuscated) DebugScreenEntries
-                if (collected.isEmpty()) {
-                    collectModernDebugEntries(mc, overlay, collected);
-                }
+        Supplier<List<String>> supplier = directF3LinesSupplier;
+        if (supplier != null) {
+            try {
+                appendStringCollection(collected, supplier.get());
+            } catch (Throwable err) {
+                diagErr("[OneClient-Diag] Direct F3 supplier error: " + err);
             }
-        } catch (Throwable err) {
-            System.err.println("[OneClient-Diag] F3 overlay capture fallback: " + err);
+        }
+
+        if (collected.isEmpty()) {
+            try {
+                Object overlay = resolveDebugOverlay(mc);
+                if (overlay != null) {
+                    // Attempt 1: MC 1.20 - 1.21.10 DebugScreenOverlay / DebugHud & 1.8.9 Ornithe list getters
+                    appendStringCollection(
+                            collected, invokeZeroArgAny(overlay, "getDebugInfo"));
+                    appendStringCollection(
+                            collected,
+                            invokeZeroArgAny(
+                                    overlay, "getGameInformation", "method_1835", "m_05947706"));
+                    appendStringCollection(
+                            collected,
+                            invokeZeroArgAny(
+                                    overlay, "getSystemInformation", "method_1839", "m_06346766"));
+
+                    // Attempt 2: MC 1.21.11 (Intermediary) & MC 26.x (Unobfuscated) DebugScreenEntries
+                    if (collected.isEmpty()) {
+                        collectModernDebugEntries(mc, overlay, collected);
+                    }
+                }
+            } catch (Throwable err) {
+                System.err.println("[OneClient-Diag] F3 overlay capture fallback: " + err);
+            }
         }
 
         // Guarantee key runtime F3 diagnostics if overlay extraction was minimal or stripped

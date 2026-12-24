@@ -1,12 +1,16 @@
 package oneclient.diag.mixin;
 
 import java.io.File;
+import java.util.ArrayList;
+import java.util.List;
 import net.minecraft.client.Minecraft;
 import net.minecraft.unmapped.C_06007608;
 import net.minecraft.unmapped.C_29144146;
 import net.minecraft.unmapped.C_34399650;
+import net.minecraft.unmapped.C_53551716;
 import net.minecraft.unmapped.C_57778754;
 import net.minecraft.unmapped.C_85740840;
+import net.minecraft.unmapped.C_97866173;
 import oneclient.diag.BenchRuntime;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
@@ -41,6 +45,9 @@ public abstract class MinecraftOrnithe189BenchMixin {
     public File f_25803373;
 
     @Shadow(remap = false)
+    public C_97866173 f_28235293;
+
+    @Shadow(remap = false)
     public abstract C_29144146 m_37046522();
 
     @Shadow(remap = false)
@@ -65,8 +72,54 @@ public abstract class MinecraftOrnithe189BenchMixin {
     private boolean oneclient$renderFrameSeen;
 
     @Unique
+    private boolean oneclient$f3SupplierRegistered;
+
+    @Unique
+    private List<String> oneclient$collectOrnithe189F3Lines() {
+        List<String> lines = new ArrayList<>();
+        C_97866173 hud = this.f_28235293;
+        if (!(hud instanceof IngameGuiOrnithe189Accessor)) {
+            return lines;
+        }
+        C_53551716 dbg = ((IngameGuiOrnithe189Accessor) hud).oneclient$getDebugOverlay();
+        if (!(dbg instanceof DebugOverlayOrnithe189Invoker)) {
+            return lines;
+        }
+        DebugOverlayOrnithe189Invoker invoker = (DebugOverlayOrnithe189Invoker) dbg;
+        try {
+            List<String> gameInfo = invoker.oneclient$callGetGameInformation();
+            if (gameInfo != null) {
+                for (String line : gameInfo) {
+                    if (line != null) {
+                        lines.add(line);
+                    }
+                }
+            }
+        } catch (Throwable err) {
+            BenchRuntime.reportMixinError("Ornithe189.f3Game", err);
+        }
+        try {
+            List<String> sysInfo = invoker.oneclient$callGetSystemInformation();
+            if (sysInfo != null) {
+                for (String line : sysInfo) {
+                    if (line != null) {
+                        lines.add(line);
+                    }
+                }
+            }
+        } catch (Throwable err) {
+            BenchRuntime.reportMixinError("Ornithe189.f3Sys", err);
+        }
+        return lines;
+    }
+
+    @Unique
     private void oneclient$publishAndTick() {
         try {
+            if (!this.oneclient$f3SupplierRegistered) {
+                this.oneclient$f3SupplierRegistered = true;
+                BenchRuntime.setDirectF3LinesSupplier(this::oneclient$collectOrnithe189F3Lines);
+            }
             BenchRuntime.updateDirectClientSnapshot(
                     this,
                     this.f_26407825,
