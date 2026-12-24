@@ -146,6 +146,7 @@ public final class BenchRuntime {
         final int flags;
         final int hotbar;
         final List<String> keys;
+        final List<String> slotItems;
 
         TickFrame(
                 int tick,
@@ -157,7 +158,8 @@ public final class BenchRuntime {
                 int perspective,
                 int flags,
                 int hotbar,
-                List<String> keys) {
+                List<String> keys,
+                List<String> slotItems) {
             this.tick = tick;
             this.x = x;
             this.y = y;
@@ -168,6 +170,7 @@ public final class BenchRuntime {
             this.flags = flags;
             this.hotbar = hotbar;
             this.keys = keys != null ? keys : Collections.emptyList();
+            this.slotItems = slotItems != null ? slotItems : Collections.emptyList();
         }
     }
 
@@ -184,6 +187,12 @@ public final class BenchRuntime {
     private static final List<String> pendingHeadPressedKeys = new ArrayList<>();
     private static final Map<String, Integer> lastRecordedClickCounts = new HashMap<>();
     private static final Set<Long> recordedModifiedChunks = new LinkedHashSet<>();
+    private static final String[] recordedHotbarSlotItems = new String[9];
+    private static boolean hotbarSnapshotInitialized;
+    private static boolean screenDirtyForHotbarSync;
+    private static volatile boolean itemRegistryResolved;
+    private static Object cachedItemRegistry;
+    private static Method cachedRegistryGetKeyMethod;
     private static boolean wasInWorldDuringRecord;
     private static float lastRecordedAttackAnim;
     private static final List<TickFrame> replayTicks = new ArrayList<>();
@@ -2923,6 +2932,9 @@ public final class BenchRuntime {
             pendingHeadPressedKeys.clear();
             lastRecordedClickCounts.clear();
             recordedModifiedChunks.clear();
+            Arrays.fill(recordedHotbarSlotItems, null);
+            hotbarSnapshotInitialized = false;
+            screenDirtyForHotbarSync = false;
             lastRecordedAttackAnim = 0.0f;
             recordingWorldFolder = folder.trim();
             recordingName = !arg.isEmpty() ? arg : recordingWorldFolder;
@@ -3193,11 +3205,39 @@ public final class BenchRuntime {
             if (options != null && cachedHideGuiField != null && cachedHideGuiField.getBoolean(options)) {
                 flags |= TICK_FLAG_HUD_HIDDEN;
             }
-            if (isNonPauseGameplayScreenOpen(mc)) {
+            boolean screenOpen = isNonPauseGameplayScreenOpen(mc);
+            if (screenOpen) {
                 flags |= TICK_FLAG_SCREEN_OPEN;
+                screenDirtyForHotbarSync = true;
             }
 
             int hotbar = readSelectedHotbarSlot(player);
+            List<String> slotItems = Collections.emptyList();
+            if (!hotbarSnapshotInitialized) {
+                for (int s = 0; s < 9; s++) {
+                    recordedHotbarSlotItems[s] = readHotbarSlotItemId(mc, player, s);
+                }
+                hotbarSnapshotInitialized = true;
+            } else if (screenOpen || screenDirtyForHotbarSync) {
+                List<String> updates = null;
+                for (int s = 0; s < 9; s++) {
+                    String curId = readHotbarSlotItemId(mc, player, s);
+                    if (curId != null && !curId.equals(recordedHotbarSlotItems[s])) {
+                        recordedHotbarSlotItems[s] = curId;
+                        if (updates == null) {
+                            updates = new ArrayList<>();
+                        }
+                        updates.add(s + "=" + curId);
+                    }
+                }
+                if (updates != null) {
+                    slotItems = updates;
+                }
+                if (!screenOpen) {
+                    screenDirtyForHotbarSync = false;
+                }
+            }
+
             List<String> keys =
                     pendingHeadPressedKeys.isEmpty()
                             ? Collections.emptyList()
@@ -3213,7 +3253,8 @@ public final class BenchRuntime {
                     }
                 }
             }
-            return new TickFrame(tickIdx, x, y, z, yaw, pitch, perspective, flags, hotbar, keys);
+            return new TickFrame(
+                    tickIdx, x, y, z, yaw, pitch, perspective, flags, hotbar, keys, slotItems);
         } catch (Throwable ignored) {
             return null;
         }
@@ -3318,6 +3359,27 @@ public final class BenchRuntime {
                         && cachedMainHandEnum != null) {
                     cachedSwingMethod.invoke(player, cachedMainHandEnum);
                 }
+                if (!curr.slotItems.isEmpty()) {
+                    for (String entry : curr.slotItems) {
+                        int eq = entry.indexOf('=');
+                        if (eq <= 0 || eq + 1 >= entry.length()) {
+                            continue;
+                        }
+                        try {
+                            int slot = Integer.parseInt(entry.substring(0, eq));
+                            String itemId = entry.substring(eq + 1).trim();
+                            if (slot >= 0 && slot <= 8 && !itemId.isEmpty()) {
+                                dispatchServerCommand(
+                                        mc,
+                                        "item replace entity @p hotbar."
+                                                + slot
+                                                + " with "
+                                                + itemId);
+                            }
+                        } catch (NumberFormatException ignored) {
+                        }
+                    }
+                }
             }
         } catch (Throwable ignored) {
         }
@@ -3369,6 +3431,22 @@ public final class BenchRuntime {
             return;
         }
         try {
+            // Call screen.onClose() first so AbstractContainerScreen invokes
+            // player.closeContainer() and sends ServerboundContainerClosePacket (closing
+            // chest/barrel lid animations cleanly on the integrated server).
+            Object screen = getCurrentScreen(mc);
+            if (screen != null) {
+                Method onClose = findZeroArgMethod(screen.getClass(), "onClose", "method_25419");
+                if (onClose != null) {
+                    try {
+                        onClose.invoke(screen);
+                        if (getCurrentScreen(mc) == null) {
+                            return;
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
             if (cachedGuiField != null) {
                 Object gui = cachedGuiField.get(mc);
                 if (gui != null) {
@@ -3395,6 +3473,94 @@ public final class BenchRuntime {
                 diagErr("[OneClient-Diag] closeCurrentScreen failed: " + err);
             }
         }
+    }
+
+    private static String readHotbarSlotItemId(Object mc, Object player, int slot) {
+        try {
+            Object inv =
+                    cachedGetInventoryMethod != null
+                            ? cachedGetInventoryMethod.invoke(player)
+                            : (cachedInventoryField != null
+                                    ? cachedInventoryField.get(player)
+                                    : null);
+            if (inv == null) {
+                return null;
+            }
+            Method getItem = findIntArgMethod(inv.getClass(), "getItem", "method_5438");
+            if (getItem == null) {
+                return null;
+            }
+            Object stack = getItem.invoke(inv, Integer.valueOf(slot));
+            if (stack == null) {
+                return "minecraft:air";
+            }
+            Object empty = invokeZeroArgAny(stack, "isEmpty", "method_7960");
+            if (Boolean.TRUE.equals(empty)) {
+                return "minecraft:air";
+            }
+            // Path 1: BuiltInRegistries.ITEM.getKey(stack.getItem())
+            Object item = invokeZeroArgAny(stack, "getItem", "method_7909");
+            if (item != null) {
+                String id = lookupItemRegistryKey(mc, item);
+                if (id != null && !id.isEmpty()) {
+                    return id;
+                }
+            }
+            // Path 2: stack.getItemHolder().getRegisteredName() (MC 1.20.5 - 26.3)
+            Object holder = invokeZeroArgAny(stack, "getItemHolder", "method_57353");
+            if (holder != null) {
+                Object regName = invokeZeroArgAny(holder, "getRegisteredName", "method_55840");
+                if (regName instanceof String && !((String) regName).isEmpty()) {
+                    return (String) regName;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static String lookupItemRegistryKey(Object mc, Object item) {
+        if (!itemRegistryResolved) {
+            synchronized (BenchRuntime.class) {
+                if (!itemRegistryResolved) {
+                    ClassLoader cl =
+                            mc != null
+                                    ? mc.getClass().getClassLoader()
+                                    : BenchRuntime.class.getClassLoader();
+                    String[][] candidates = {
+                        {"net.minecraft.core.registries.BuiltInRegistries", "ITEM", "getKey"},
+                        {"net.minecraft.class_7923", "field_41178", "method_10221"}
+                    };
+                    for (String[] c : candidates) {
+                        try {
+                            Class<?> regHolder = Class.forName(c[0], false, cl);
+                            Field f = regHolder.getField(c[1]);
+                            Object reg = f.get(null);
+                            if (reg != null) {
+                                Method getKey = findOneArgMethod(reg.getClass(), c[2]);
+                                if (getKey != null) {
+                                    cachedItemRegistry = reg;
+                                    cachedRegistryGetKeyMethod = getKey;
+                                    break;
+                                }
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                    itemRegistryResolved = true;
+                }
+            }
+        }
+        if (cachedItemRegistry != null && cachedRegistryGetKeyMethod != null) {
+            try {
+                Object key = cachedRegistryGetKeyMethod.invoke(cachedItemRegistry, item);
+                if (key != null) {
+                    return key.toString();
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return null;
     }
 
     private static Object[] resolveKeyMappingsArray(Object mc) {
@@ -3877,6 +4043,16 @@ public final class BenchRuntime {
                     }
                     sb.append(']');
                 }
+                if (f.slotItems != null && !f.slotItems.isEmpty()) {
+                    sb.append(",\"s\":[");
+                    for (int si = 0; si < f.slotItems.size(); si++) {
+                        if (si > 0) {
+                            sb.append(',');
+                        }
+                        sb.append('"').append(escapeJson(f.slotItems.get(si))).append('"');
+                    }
+                    sb.append(']');
+                }
                 sb.append("}");
                 if (i + 1 < recordedTicks.size()) {
                     sb.append(",");
@@ -3948,7 +4124,8 @@ public final class BenchRuntime {
                 int f = matchJsonIntDefault(obj, "f", 0);
                 int h = matchJsonIntDefault(obj, "h", 0);
                 List<String> keys = matchJsonStringArray(obj, "k");
-                replayTicks.add(new TickFrame(t, x, y, z, yaw, pitch, p, f, h, keys));
+                List<String> slotItems = matchJsonStringArray(obj, "s");
+                replayTicks.add(new TickFrame(t, x, y, z, yaw, pitch, p, f, h, keys, slotItems));
             }
             diagInfo(
                     "[OneClient-Diag] Loaded "

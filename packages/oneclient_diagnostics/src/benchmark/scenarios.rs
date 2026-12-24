@@ -47,6 +47,9 @@ pub struct DiagnosticRecordingTick {
     /// Active `KeyMapping` IDs held or clicked on this tick (e.g. `key.attack`, `key.use`, `key.zoomify.zoom`).
     #[serde(rename = "k", default, skip_serializing_if = "Vec::is_empty")]
     pub keys: Vec<String>,
+    /// Hotbar slot item updates made via GUI (Creative Inventory / chests), encoded as `"<slot>=<item_id>"`.
+    #[serde(rename = "s", default, skip_serializing_if = "Vec::is_empty")]
+    pub slot_items: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -699,6 +702,7 @@ mod tests {
                     } else {
                         Vec::new()
                     },
+                    slot_items: Vec::new(),
                 })
                 .collect(),
         };
@@ -844,6 +848,7 @@ mod tests {
                 flags: 0,
                 hotbar: 0,
                 keys: vec!["key.attack".to_string()],
+                slot_items: vec!["0=minecraft:diamond_pickaxe".to_string()],
             }],
         };
         fs::write(
