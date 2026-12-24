@@ -4073,6 +4073,14 @@ async fn write_options_fullscreen(game_dir: &Path, enabled: bool) -> std::io::Re
     tokio::fs::write(&options_path, output).await
 }
 
+#[cfg(any(windows, test))]
+const FOCUS_RECLAIM_USER_IDLE_MS: u64 = 2_000;
+
+#[cfg(any(windows, test))]
+fn should_reclaim_unfocused_window(is_new_hwnd: bool, user_idle_ms: Option<u64>) -> bool {
+    is_new_hwnd || user_idle_ms.is_none_or(|ms| ms >= FOCUS_RECLAIM_USER_IDLE_MS)
+}
+
 fn spawn_game_window_focus_task(
     state: Arc<LauncherState>,
     cluster_id: i64,
@@ -4085,25 +4093,51 @@ fn spawn_game_window_focus_task(
     {
         win32_focus::allow_set_foreground(pid);
         tokio::spawn(async move {
-            let deadline = Instant::now() + Duration::from_secs(180);
-            while Instant::now() < deadline {
-                if !state.games.is_active(cluster_id) {
-                    return;
-                }
-                let focused = tokio::task::spawn_blocking(move || win32_focus::focus_pid_window(pid))
-                    .await
-                    .unwrap_or(false);
-                if focused {
-                    tokio::time::sleep(Duration::from_millis(1500)).await;
-                    if state.games.is_active(cluster_id) {
-                        let _ = tokio::task::spawn_blocking(move || {
-                            win32_focus::focus_pid_window(pid)
-                        })
-                        .await;
+            let deadline = Instant::now() + Duration::from_secs(600);
+            let mut last_hwnd: isize = 0;
+            let mut ever_seen = false;
+
+            while state.games.is_active(cluster_id) && Instant::now() < deadline {
+                let prev_hwnd = last_hwnd;
+                let poll = tokio::task::spawn_blocking(move || {
+                    let mut tracked = prev_hwnd;
+                    let outcome = win32_focus::ensure_pid_window_focused(
+                        pid,
+                        &mut tracked,
+                        ever_seen,
+                    );
+                    (outcome, tracked)
+                })
+                .await;
+
+                if let Ok((outcome, updated_hwnd)) = poll {
+                    last_hwnd = updated_hwnd;
+                    match outcome {
+                        win32_focus::FocusPollOutcome::NoWindow => {}
+                        win32_focus::FocusPollOutcome::AlreadyFocused(_) => {
+                            ever_seen = true;
+                        }
+                        win32_focus::FocusPollOutcome::Focused(hwnd) => {
+                            ever_seen = true;
+                            tracing::debug!(
+                                cluster_id,
+                                pid,
+                                hwnd,
+                                "brought benchmark game window to foreground"
+                            );
+                        }
+                        win32_focus::FocusPollOutcome::DeferredToUser(_) => {
+                            ever_seen = true;
+                        }
                     }
-                    return;
                 }
-                tokio::time::sleep(Duration::from_millis(350)).await;
+
+                let sleep_dur = if ever_seen {
+                    Duration::from_millis(1000)
+                } else {
+                    Duration::from_millis(350)
+                };
+                tokio::time::sleep(sleep_dur).await;
             }
         });
     }
@@ -4117,13 +4151,23 @@ fn spawn_game_window_focus_task(
 mod win32_focus {
     use std::ffi::c_void;
 
+    use super::should_reclaim_unfocused_window;
+
     type Hwnd = isize;
     type Bool = i32;
     type Dword = u32;
     type Lparam = isize;
 
+    const GW_OWNER: u32 = 4;
     const SW_RESTORE: i32 = 9;
-    const SW_SHOW: i32 = 5;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum FocusPollOutcome {
+        NoWindow,
+        AlreadyFocused(Hwnd),
+        Focused(Hwnd),
+        DeferredToUser(Hwnd),
+    }
 
     #[repr(C)]
     struct Rect {
@@ -4131,6 +4175,12 @@ mod win32_focus {
         top: i32,
         right: i32,
         bottom: i32,
+    }
+
+    #[repr(C)]
+    struct LastInputInfo {
+        cb_size: Dword,
+        dw_time: Dword,
     }
 
     #[link(name = "user32")]
@@ -4143,7 +4193,10 @@ mod win32_focus {
             l_param: Lparam,
         ) -> Bool;
         fn GetForegroundWindow() -> Hwnd;
+        fn GetLastInputInfo(plii: *mut LastInputInfo) -> Bool;
+        fn GetWindow(hwnd: Hwnd, u_cmd: u32) -> Hwnd;
         fn GetWindowRect(hwnd: Hwnd, lp_rect: *mut Rect) -> Bool;
+        fn GetWindowTextLengthW(hwnd: Hwnd) -> i32;
         fn GetWindowThreadProcessId(hwnd: Hwnd, lpdw_process_id: *mut Dword) -> Dword;
         fn IsIconic(hwnd: Hwnd) -> Bool;
         fn IsWindowVisible(hwnd: Hwnd) -> Bool;
@@ -4154,11 +4207,14 @@ mod win32_focus {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetCurrentThreadId() -> Dword;
+        fn GetTickCount() -> Dword;
     }
 
     struct SearchCtx {
         target_pid: Dword,
-        found_hwnd: Hwnd,
+        best_hwnd: Hwnd,
+        best_score: i64,
+        best_is_iconic: bool,
     }
 
     unsafe extern "system" fn enum_proc(hwnd: Hwnd, lparam: Lparam) -> Bool {
@@ -4170,24 +4226,73 @@ mod win32_focus {
         unsafe {
             GetWindowThreadProcessId(hwnd, &mut window_pid);
         }
-        if window_pid == ctx.target_pid {
+        if window_pid != ctx.target_pid {
+            return 1;
+        }
+        // Skip owned popup/tool windows.
+        if unsafe { GetWindow(hwnd, GW_OWNER) } != 0 {
+            return 1;
+        }
+
+        let iconic = unsafe { IsIconic(hwnd) } != 0;
+        let score = if iconic {
+            // Minimized windows report ~160x28 at (-32000, -32000), so match them by title
+            // with lower priority than any visible >=200x200 window.
+            if unsafe { GetWindowTextLengthW(hwnd) } > 0 {
+                1
+            } else {
+                return 1;
+            }
+        } else {
             let mut rect = Rect {
                 left: 0,
                 top: 0,
                 right: 0,
                 bottom: 0,
             };
-            if unsafe { GetWindowRect(hwnd, &mut rect) } != 0 {
-                let width = rect.right - rect.left;
-                let height = rect.bottom - rect.top;
-                if width < 200 || height < 200 {
-                    return 1;
-                }
+            if unsafe { GetWindowRect(hwnd, &mut rect) } == 0 {
+                return 1;
             }
-            ctx.found_hwnd = hwnd;
-            return 0;
+            let width = rect.right - rect.left;
+            let height = rect.bottom - rect.top;
+            if width < 200 || height < 200 {
+                return 1;
+            }
+            i64::from(width).saturating_mul(i64::from(height)).max(2)
+        };
+
+        if score > ctx.best_score {
+            ctx.best_hwnd = hwnd;
+            ctx.best_score = score;
+            ctx.best_is_iconic = iconic;
         }
         1
+    }
+
+    fn find_pid_main_window(pid: u32) -> Option<(Hwnd, bool)> {
+        let mut ctx = SearchCtx {
+            target_pid: pid,
+            best_hwnd: 0,
+            best_score: 0,
+            best_is_iconic: false,
+        };
+        unsafe {
+            EnumWindows(enum_proc, (&mut ctx as *mut SearchCtx as *mut c_void) as Lparam);
+        }
+        (ctx.best_hwnd != 0).then_some((ctx.best_hwnd, ctx.best_is_iconic))
+    }
+
+    pub fn user_idle_ms() -> Option<u64> {
+        let mut lii = LastInputInfo {
+            cb_size: std::mem::size_of::<LastInputInfo>() as Dword,
+            dw_time: 0,
+        };
+        let ok = unsafe { GetLastInputInfo(&mut lii) };
+        if ok == 0 {
+            return None;
+        }
+        let now = unsafe { GetTickCount() };
+        Some(u64::from(now.wrapping_sub(lii.dw_time)))
     }
 
     pub fn allow_set_foreground(pid: u32) {
@@ -4196,26 +4301,39 @@ mod win32_focus {
         }
     }
 
-    pub fn focus_pid_window(pid: u32) -> bool {
-        let mut ctx = SearchCtx {
-            target_pid: pid,
-            found_hwnd: 0,
+    pub fn ensure_pid_window_focused(
+        pid: u32,
+        last_hwnd: &mut Hwnd,
+        check_user_idle: bool,
+    ) -> FocusPollOutcome {
+        let Some((hwnd, iconic)) = find_pid_main_window(pid) else {
+            return FocusPollOutcome::NoWindow;
         };
-        unsafe {
-            EnumWindows(enum_proc, (&mut ctx as *mut SearchCtx as *mut c_void) as Lparam);
+
+        let fg_hwnd = unsafe { GetForegroundWindow() };
+        // Never call ShowWindow / AttachThreadInput / SetForegroundWindow on a window that is
+        // already foreground and not minimized (avoids perturbing LWJGL 2 exclusive fullscreen).
+        if !iconic && fg_hwnd == hwnd {
+            *last_hwnd = hwnd;
+            return FocusPollOutcome::AlreadyFocused(hwnd);
         }
-        let hwnd = ctx.found_hwnd;
-        if hwnd == 0 {
-            return false;
+
+        let is_new_hwnd = hwnd != *last_hwnd;
+        let idle = if check_user_idle && !is_new_hwnd {
+            user_idle_ms()
+        } else {
+            None
+        };
+        if !should_reclaim_unfocused_window(is_new_hwnd, idle) {
+            return FocusPollOutcome::DeferredToUser(hwnd);
         }
 
         unsafe {
-            if IsIconic(hwnd) != 0 {
+            let _ = AllowSetForegroundWindow(pid);
+            if iconic {
                 let _ = ShowWindow(hwnd, SW_RESTORE);
-            } else {
-                let _ = ShowWindow(hwnd, SW_SHOW);
             }
-            let fg_hwnd = GetForegroundWindow();
+
             let cur_tid = GetCurrentThreadId();
             let fg_tid = if fg_hwnd != 0 {
                 GetWindowThreadProcessId(fg_hwnd, std::ptr::null_mut())
@@ -4224,24 +4342,28 @@ mod win32_focus {
             };
             let target_tid = GetWindowThreadProcessId(hwnd, std::ptr::null_mut());
 
-            if fg_tid != 0 && fg_tid != cur_tid {
+            let attach_fg = fg_tid != 0 && fg_tid != cur_tid;
+            let attach_target = target_tid != 0 && target_tid != cur_tid && target_tid != fg_tid;
+
+            if attach_fg {
                 let _ = AttachThreadInput(cur_tid, fg_tid, 1);
             }
-            if target_tid != 0 && target_tid != cur_tid {
+            if attach_target {
                 let _ = AttachThreadInput(cur_tid, target_tid, 1);
             }
 
-            let ok = SetForegroundWindow(hwnd) != 0;
+            let _ = SetForegroundWindow(hwnd);
             let _ = BringWindowToTop(hwnd);
 
-            if target_tid != 0 && target_tid != cur_tid {
+            if attach_target {
                 let _ = AttachThreadInput(cur_tid, target_tid, 0);
             }
-            if fg_tid != 0 && fg_tid != cur_tid {
+            if attach_fg {
                 let _ = AttachThreadInput(cur_tid, fg_tid, 0);
             }
-            ok || GetForegroundWindow() == hwnd
         }
+        *last_hwnd = hwnd;
+        FocusPollOutcome::Focused(hwnd)
     }
 }
 
@@ -4666,6 +4788,19 @@ mod tests {
 
         // Live Win32 query succeeds on Windows.
         assert!(query_system_times().is_some());
+    }
+
+    #[test]
+    fn focus_reclaim_policy_respects_new_windows_and_user_idle() {
+        assert!(should_reclaim_unfocused_window(true, Some(0)));
+        assert!(should_reclaim_unfocused_window(true, Some(5000)));
+        assert!(should_reclaim_unfocused_window(false, Some(2000)));
+        assert!(should_reclaim_unfocused_window(false, Some(5000)));
+        assert!(!should_reclaim_unfocused_window(false, Some(0)));
+        assert!(!should_reclaim_unfocused_window(false, Some(1999)));
+        assert!(should_reclaim_unfocused_window(false, None));
+        #[cfg(windows)]
+        assert!(win32_focus::user_idle_ms().is_some());
     }
 
     #[test]
