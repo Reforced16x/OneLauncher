@@ -44,6 +44,9 @@ public abstract class MinecraftOrnithe189BenchMixin {
     public abstract C_29144146 m_37046522();
 
     @Shadow(remap = false)
+    public abstract boolean m_10057689();
+
+    @Shadow(remap = false)
     public abstract void m_16362034(String folderName, String worldName, C_06007608 settings);
 
     @Shadow(remap = false)
@@ -70,7 +73,7 @@ public abstract class MinecraftOrnithe189BenchMixin {
                     this.f_28396371,
                     this.f_70816363,
                     this.f_25803373,
-                    this.m_37046522());
+                    this.m_10057689() ? this.m_37046522() : null);
             BenchRuntime.onClientTick(this);
         } catch (Throwable err) {
             BenchRuntime.reportMixinError("Ornithe189.tick", err);

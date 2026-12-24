@@ -304,9 +304,11 @@ public final class BenchRuntime {
         } catch (Throwable ignored) {
         }
         boolean polyLobby = false;
-        try {
-            polyLobby = isPolyPlusLobbyShowing(mc);
-        } catch (Throwable ignored) {
+        if (mc != null && tickHookConfirmed) {
+            try {
+                polyLobby = isPolyPlusLobbyShowing(mc);
+            } catch (Throwable ignored) {
+            }
         }
         return "ticks="
                 + clientTickCount
@@ -1441,6 +1443,9 @@ public final class BenchRuntime {
             return directServer;
         }
         try {
+            if (Boolean.FALSE.equals(invokeZeroArgAny(mc, "m_10057689"))) {
+                return null;
+            }
             if (cachedGetServerMethod != null) {
                 Object srv = cachedGetServerMethod.invoke(mc);
                 if (srv != null) {

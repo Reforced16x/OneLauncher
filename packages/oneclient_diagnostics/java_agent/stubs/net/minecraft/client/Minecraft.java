@@ -25,6 +25,10 @@ public class Minecraft {
         return null;
     }
 
+    public boolean m_10057689() {
+        return false;
+    }
+
     public void m_16362034(String folderName, String worldName, C_06007608 settings) {}
 
     public void m_52715402(C_85740840 screen) {}
