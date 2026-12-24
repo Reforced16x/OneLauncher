@@ -2702,7 +2702,7 @@ async fn read_pass_log_and_spark_urls(
         if !is_log_fresh_since_launch(&path, launch_wall_time) {
             continue;
         }
-        let Ok(text) = tokio::fs::read_to_string(&path).await else {
+        let Ok(text) = read_text_lossy(&path).await else {
             continue;
         };
         if text.trim().is_empty() {
@@ -2720,7 +2720,7 @@ async fn read_pass_log_and_spark_urls(
     }
     let latest_text = best_latest.map(|(_, text)| text);
     let output_text = match cluster_output_log(cluster) {
-        Ok(path) => tokio::fs::read_to_string(&path)
+        Ok(path) => read_text_lossy(&path)
             .await
             .ok()
             .filter(|s| !s.trim().is_empty()),
@@ -3414,7 +3414,7 @@ async fn write_diagnostics_graphics_backend(
     }
 
     let options_path = game_dir.join("options.txt");
-    let existing = match tokio::fs::read_to_string(&options_path).await {
+    let existing = match read_text_lossy(&options_path).await {
         Ok(text) => text,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(err) => return Err(err),
@@ -4025,10 +4025,15 @@ fn ensure_fullscreen_game_arg(game_args: &mut Vec<String>) {
     }
 }
 
+async fn read_text_lossy(path: &Path) -> std::io::Result<String> {
+    let bytes = tokio::fs::read(path).await?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 #[cfg(test)]
 async fn read_options_fullscreen(game_dir: &Path) -> Option<bool> {
     let options_path = game_dir.join("options.txt");
-    let content = tokio::fs::read_to_string(options_path).await.ok()?;
+    let content = read_text_lossy(&options_path).await.ok()?;
     for line in content.lines() {
         let trimmed = line.trim();
         if let Some(val) = trimmed.strip_prefix("fullscreen:") {
@@ -4044,28 +4049,50 @@ async fn read_options_fullscreen(game_dir: &Path) -> Option<bool> {
 
 async fn write_options_fullscreen(game_dir: &Path, enabled: bool) -> std::io::Result<()> {
     let options_path = game_dir.join("options.txt");
-    let existing = match tokio::fs::read_to_string(&options_path).await {
-        Ok(text) => text,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+    let existing = match tokio::fs::read(&options_path).await {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(err) => return Err(err),
     };
-    let line_ending = if existing.contains("\r\n") { "\r\n" } else { "\n" };
-    let target_line = format!("fullscreen:{}", if enabled { "true" } else { "false" });
-    let mut lines: Vec<String> = existing.lines().map(str::to_string).collect();
+    let line_ending: &[u8] = if existing.windows(2).any(|w| w == b"\r\n") {
+        b"\r\n"
+    } else {
+        b"\n"
+    };
+    let target_line = if enabled {
+        b"fullscreen:true".as_slice()
+    } else {
+        b"fullscreen:false".as_slice()
+    };
+
+    let mut lines: Vec<Vec<u8>> = existing
+        .split(|&b| b == b'\n')
+        .map(|line| line.strip_suffix(b"\r").unwrap_or(line).to_vec())
+        .collect();
+    if matches!(lines.last(), Some(last) if last.is_empty()) {
+        lines.pop();
+    }
+
     let mut updated = false;
     for line in &mut lines {
-        if line.trim_start().starts_with("fullscreen:") {
-            *line = target_line.clone();
+        let trimmed_start = line
+            .iter()
+            .position(|b| !b.is_ascii_whitespace())
+            .map_or(&[][..], |idx| &line[idx..]);
+        if trimmed_start.starts_with(b"fullscreen:") {
+            *line = target_line.to_vec();
             updated = true;
             break;
         }
     }
     if !updated {
-        lines.push(target_line);
+        lines.push(target_line.to_vec());
     }
-    let mut output = lines.join(line_ending);
-    if !output.is_empty() {
-        output.push_str(line_ending);
+
+    let mut output = Vec::with_capacity(existing.len() + target_line.len() + 2);
+    for line in &lines {
+        output.extend_from_slice(line);
+        output.extend_from_slice(line_ending);
     }
     if let Some(parent) = options_path.parent() {
         tokio::fs::create_dir_all(parent).await?;
@@ -4484,6 +4511,30 @@ mod tests {
         ensure_fullscreen_game_arg(&mut args);
         ensure_fullscreen_game_arg(&mut args);
         assert_eq!(args.iter().filter(|a| *a == "--fullscreen").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn write_options_fullscreen_preserves_windows1252_bytes() {
+        let dir = polyio::tempdir().await.unwrap();
+        let game_dir = dir.dir_path();
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"renderDistance:16\r\nresourcePacks:[\"7 force ");
+        raw.push(0xA7);
+        raw.extend_from_slice(b"816x.zip\"]\r\nfullscreen:false\r\nmaxFps:260\r\n");
+        tokio::fs::write(game_dir.join("options.txt"), &raw)
+            .await
+            .unwrap();
+
+        assert_eq!(read_options_fullscreen(game_dir).await, Some(false));
+        write_options_fullscreen(game_dir, true).await.unwrap();
+        assert_eq!(read_options_fullscreen(game_dir).await, Some(true));
+
+        let updated = tokio::fs::read(game_dir.join("options.txt"))
+            .await
+            .unwrap();
+        assert!(updated.windows(2).any(|w| w == [b' ', 0xA7]));
+        assert!(updated.windows(b"fullscreen:true".len()).any(|w| w == b"fullscreen:true"));
+        assert!(updated.windows(b"maxFps:260".len()).any(|w| w == b"maxFps:260"));
     }
 
     #[tokio::test]

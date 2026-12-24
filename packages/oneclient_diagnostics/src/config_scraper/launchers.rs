@@ -126,7 +126,7 @@ pub fn scan_prism_root(root: &Path) -> Vec<ScrapedInstanceConfig> {
     };
 
     let mut instances_dir = effective_root.join("instances");
-    if let Ok(cfg) = std::fs::read_to_string(effective_root.join("prismlauncher.cfg")) {
+    if let Some(cfg) = read_text_file_lossy(&effective_root.join("prismlauncher.cfg")) {
         for line in cfg.lines() {
             if let Some(dir) = line.trim().strip_prefix("InstanceDir=") {
                 let candidate = Path::new(dir.trim());
@@ -367,6 +367,11 @@ pub fn scan_oneclient_root(root: &Path) -> Vec<ScrapedInstanceConfig> {
     results
 }
 
+fn read_text_file_lossy(path: &Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 #[must_use]
 pub fn scrape_instance_dir(
     source: LauncherSource,
@@ -378,13 +383,13 @@ pub fn scrape_instance_dir(
     let mut scraped_files = Vec::new();
 
     let options_path = game_dir.join("options.txt");
-    if let Ok(contents) = std::fs::read_to_string(&options_path) {
+    if let Some(contents) = read_text_file_lossy(&options_path) {
         video = parse_options_txt(&contents);
         scraped_files.push(options_path);
     }
 
     let optionsof_path = game_dir.join("optionsof.txt");
-    if let Ok(contents) = std::fs::read_to_string(&optionsof_path) {
+    if let Some(contents) = read_text_file_lossy(&optionsof_path) {
         merge_optifine_options_txt(&mut video, &contents);
         scraped_files.push(optionsof_path);
     }
@@ -405,7 +410,7 @@ pub fn scrape_instance_dir(
     }
 
     let iris_path = config_dir.join("iris.properties");
-    if let Ok(contents) = std::fs::read_to_string(&iris_path) {
+    if let Some(contents) = read_text_file_lossy(&iris_path) {
         parse_iris_properties(&contents, &mut mod_options);
         scraped_files.push(iris_path);
     }
@@ -508,7 +513,7 @@ struct ExtractedProfileMeta {
 }
 
 fn read_prism_instance_cfg(path: &Path) -> ExtractedProfileMeta {
-    let Ok(contents) = std::fs::read_to_string(path) else {
+    let Some(contents) = read_text_file_lossy(path) else {
         return ExtractedProfileMeta::default();
     };
 
@@ -833,6 +838,43 @@ mod tests {
         let results = scan_oneclient_root(&scratch);
         let names: Vec<&str> = results.iter().map(|r| r.instance_name.as_str()).collect();
         assert_eq!(names, vec!["1.8.9 Fabric"]);
+
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn scrape_instance_dir_decodes_windows1252_options_txt_and_optifine() {
+        let scratch = std::env::temp_dir().join(format!(
+            "oneclient_diag_win1252_opts_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir_all(&scratch).unwrap();
+
+        // Raw 0xA7 (`§` in Windows-1252) is invalid UTF-8 and must not cause options.txt to be skipped.
+        let mut raw_options = Vec::new();
+        raw_options.extend_from_slice(b"renderDistance:16\r\nmaxFps:260\r\n");
+        raw_options.extend_from_slice(b"resourcePacks:[\"7 force ");
+        raw_options.push(0xA7);
+        raw_options.extend_from_slice(b"816x.zip\"]\r\n");
+        raw_options.extend_from_slice(b"enableVsync:false\r\nfancyGraphics:false\r\nrenderClouds:false\r\n");
+        std::fs::write(scratch.join("options.txt"), raw_options).unwrap();
+        std::fs::write(
+            scratch.join("optionsof.txt"),
+            "ofFastRender:true\r\nofChunkUpdates:2\r\nofSmoothFps:false\r\n",
+        )
+        .unwrap();
+
+        let scraped = scrape_instance_dir(LauncherSource::Prism, "forge 189", &scratch);
+        assert_eq!(scraped.video.render_distance, Some(16));
+        assert_eq!(scraped.video.max_fps, Some(260));
+        assert_eq!(scraped.video.vsync, Some(false));
+        assert_eq!(scraped.video.graphics_mode.as_deref(), Some("fast"));
+        assert_eq!(scraped.video.render_clouds.as_deref(), Some("false"));
+        assert_eq!(scraped.video.optifine_fast_render, Some(true));
+        assert_eq!(scraped.video.optifine_chunk_updates, Some(2));
+        assert_eq!(scraped.video.optifine_smooth_fps, Some(false));
+        assert_eq!(scraped.scraped_files.len(), 2);
 
         let _ = std::fs::remove_dir_all(&scratch);
     }

@@ -786,7 +786,7 @@ impl DiagnosticPayload {
                         inst.java_path, inst.jvm_args
                     );
                 }
-                let _ = writeln!(
+                let _ = write!(
                     out,
                     "- **Video:** `renderDistance={:?}`, `simulationDistance={:?}`, `maxFps={:?}`, `vsync={:?}`, `preferredBackend={:?}`",
                     inst.video.render_distance,
@@ -795,6 +795,14 @@ impl DiagnosticPayload {
                     inst.video.vsync,
                     inst.video.preferred_graphics_backend
                 );
+                if inst.video.graphics_mode.is_some() || inst.video.render_clouds.is_some() {
+                    let _ = write!(
+                        out,
+                        ", `graphics={:?}`, `clouds={:?}`",
+                        inst.video.graphics_mode, inst.video.render_clouds
+                    );
+                }
+                let _ = writeln!(out);
                 let _ = writeln!(
                     out,
                     "- **Perf / Culling:** `sodiumEntityCulling={:?}`, `blockFaceCulling={:?}`, `tickCulling={:?}`, `shaders={:?}`, `lunarEntityCulling={:?}`",
@@ -804,6 +812,18 @@ impl DiagnosticPayload {
                     inst.mod_options.shaders_enabled,
                     inst.mod_options.lunar_entity_culling
                 );
+                if inst.video.optifine_fast_render.is_some()
+                    || inst.video.optifine_chunk_updates.is_some()
+                    || inst.video.optifine_smooth_fps.is_some()
+                {
+                    let _ = writeln!(
+                        out,
+                        "- **OptiFine:** `fastRender={:?}`, `chunkUpdates={:?}`, `smoothFps={:?}`",
+                        inst.video.optifine_fast_render,
+                        inst.video.optifine_chunk_updates,
+                        inst.video.optifine_smooth_fps
+                    );
+                }
                 for finding in &inst.findings {
                     let _ = writeln!(
                         out,

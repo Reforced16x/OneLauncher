@@ -41,6 +41,12 @@ pub fn parse_options_txt(contents: &str) -> VideoOptions {
             "enableVsync" => out.vsync = parse_bool(value),
             "fullscreen" => out.fullscreen = parse_bool(value),
             "graphicsMode" => out.graphics_mode = Some(normalize_graphics_mode(value)),
+            "fancyGraphics" => {
+                if out.graphics_mode.is_none() {
+                    out.graphics_mode = parse_bool(value)
+                        .map(|fancy| if fancy { "fancy" } else { "fast" }.to_string());
+                }
+            }
             "graphicsPreset" => {
                 if !value.is_empty() {
                     out.graphics_preset = Some(value.to_string());
@@ -185,5 +191,23 @@ simulationDistance:12\r\n";
         assert_eq!(opts.optifine_fast_render, Some(true));
         assert_eq!(opts.optifine_chunk_updates, Some(3));
         assert_eq!(opts.optifine_smooth_fps, Some(false));
+    }
+
+    #[test]
+    fn parses_legacy_fancy_graphics_without_overriding_graphics_mode() {
+        assert_eq!(
+            parse_options_txt("fancyGraphics:false\n").graphics_mode.as_deref(),
+            Some("fast")
+        );
+        assert_eq!(
+            parse_options_txt("fancyGraphics:true\n").graphics_mode.as_deref(),
+            Some("fancy")
+        );
+        assert_eq!(
+            parse_options_txt("graphicsMode:2\nfancyGraphics:false\n")
+                .graphics_mode
+                .as_deref(),
+            Some("fabulous")
+        );
     }
 }
