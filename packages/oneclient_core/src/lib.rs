@@ -50,7 +50,7 @@ pub use diagnostics_runner::{
     apply_diagnostics_graphics_backend_fix, extract_spark_urls_from_log,
     is_diagnostics_active_cluster, is_diagnostics_active_game_dir, is_diagnostics_shadow_cluster,
     launch_diagnostic_recording_session, preflight_cluster_diagnostics,
-    recover_interrupted_diagnostics, run_cluster_diagnostics,
+    recover_interrupted_diagnostics, retry_diagnostics_upload, run_cluster_diagnostics,
 };
 pub use disable_warnings::{DisableWarnings, fetch_disable_warnings};
 pub use error::{LauncherError, LauncherResult, SentryExclusion};

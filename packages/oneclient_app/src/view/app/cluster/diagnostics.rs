@@ -9,7 +9,8 @@ use oneclient_core::{
     DetectedExternalTarget, DiagnosticsPhase, DiagnosticsPreflight, DiagnosticsProgress,
     DiagnosticsRunOptions, PassExecutionState, PassProgressEntry,
     apply_diagnostics_graphics_backend_fix, inspect_external_instance_folder,
-    launch_diagnostic_recording_session, preflight_cluster_diagnostics, run_cluster_diagnostics,
+    launch_diagnostic_recording_session, preflight_cluster_diagnostics, retry_diagnostics_upload,
+    run_cluster_diagnostics,
 };
 use oneclient_diagnostics::{
     ApiComparisonScope, BenchmarkMode, BuiltInPassId, CustomPassSpec, GraphicsApiTestToggle,
@@ -151,6 +152,8 @@ impl Component for DiagnosticsModal {
             })
         });
         let mut copied_again = use_state(|| false);
+        let mut copied_report = use_state(|| false);
+        let mut retrying_upload = use_state(|| false);
         let mut ram_fix_applied = use_state(|| false);
         let mut api_fix_applied = use_state(|| false);
         let mut api_fix_busy = use_state(|| false);
@@ -357,6 +360,8 @@ impl Component for DiagnosticsModal {
                 return;
             }
             copied_again.set(false);
+            copied_report.set(false);
+            retrying_upload.set(false);
             ram_fix_applied.set(false);
             api_fix_applied.set(false);
             api_fix_busy.set(false);
@@ -609,10 +614,15 @@ impl Component for DiagnosticsModal {
             Some(p) if p.phase == DiagnosticsPhase::Completed => {
                 let copy_url = p.publish_outcome.as_ref().map(|o| o.upload.url.clone());
                 let open_url = copy_url.clone();
+                let preview_for_retry = p.rendered_preview.clone();
+                let preview_for_copy = p.rendered_preview.clone();
+                let retry_format = p.payload_format;
+                let local_path_for_open = p.local_report_path.clone();
                 let ram_fix_spec = p.remediation.ram_fix.clone();
                 let api_fix_spec = p.remediation.graphics_backend_fix.clone();
                 let ram_dispatch = dispatch.clone();
                 let api_dispatch = dispatch.clone();
+                let retry_dispatch = dispatch.clone();
                 let rem_ui = RemediationUiState {
                     ram_applied: *ram_fix_applied.read(),
                     api_applied: *api_fix_applied.read(),
@@ -622,6 +632,8 @@ impl Component for DiagnosticsModal {
                 render_completed_view(
                     p,
                     *copied_again.read(),
+                    *copied_report.read(),
+                    *retrying_upload.read(),
                     rem_ui,
                     move |_| {
                         let Some(spec) = ram_fix_spec.clone() else {
@@ -722,7 +734,73 @@ impl Component for DiagnosticsModal {
                         }
                     },
                     move |_| {
+                        let Some(text) = preview_for_retry.clone() else {
+                            return;
+                        };
+                        if *retrying_upload.peek() {
+                            return;
+                        }
+                        let notify_dispatch = retry_dispatch.clone();
+                        retrying_upload.set(true);
+                        spawn(async move {
+                            let res = off_ui(retry_diagnostics_upload(text, retry_format, true)).await;
+                            retrying_upload.set(false);
+                            match res {
+                                Ok(outcome) => {
+                                    let url = outcome.upload.url.clone();
+                                    let copied = outcome.copied_to_clipboard;
+                                    let current = progress.peek().clone();
+                                    if let Some(mut snap) = current {
+                                        snap.publish_outcome = Some(outcome);
+                                        snap.upload_error = None;
+                                        snap.status_message = if copied {
+                                            format!(
+                                                "Diagnostics complete! Uploaded to {url} and copied to clipboard."
+                                            )
+                                        } else {
+                                            format!("Diagnostics complete! Uploaded to {url}.")
+                                        };
+                                        progress.set(Some(snap));
+                                    }
+                                    copied_again.set(false);
+                                    notify_dispatch
+                                        .notify("Report Uploaded to mclo.gs")
+                                        .body(if copied {
+                                            format!("Uploaded & copied to clipboard: {url}")
+                                        } else {
+                                            format!("Uploaded: {url}")
+                                        })
+                                        .info()
+                                        .toast_only()
+                                        .send();
+                                }
+                                Err(err) => {
+                                    let current = progress.peek().clone();
+                                    if let Some(mut snap) = current {
+                                        snap.upload_error = Some(err.to_string());
+                                        progress.set(Some(snap));
+                                    }
+                                }
+                            }
+                        });
+                    },
+                    move |_| {
+                        if let Some(text) = preview_for_copy.clone()
+                            && freya::text_edit::Clipboard::set(text).is_ok()
+                        {
+                            copied_report.set(true);
+                        }
+                    },
+                    move |_| {
+                        if let Some(path) = local_path_for_open.as_deref() {
+                            crate::platform::open_path(&path.to_string_lossy());
+                        }
+                    },
+                    move |_| {
                         clear_active_run(cluster_id);
+                        copied_again.set(false);
+                        copied_report.set(false);
+                        retrying_upload.set(false);
                         ram_fix_applied.set(false);
                         api_fix_applied.set(false);
                         api_fix_busy.set(false);
@@ -1466,32 +1544,57 @@ struct RemediationUiState {
 fn render_completed_view(
     p: &DiagnosticsProgress,
     copied_again: bool,
+    copied_report: bool,
+    retrying_upload: bool,
     rem_ui: RemediationUiState,
     on_toggle_ram_fix: impl FnMut(Event<PressEventData>) + 'static,
     on_toggle_api_fix: impl FnMut(Event<PressEventData>) + 'static,
     on_copy: impl FnMut(Event<PressEventData>) + 'static,
     on_open_url: impl FnMut(Event<PressEventData>) + 'static,
+    on_retry_upload: impl FnMut(Event<PressEventData>) + 'static,
+    on_copy_report: impl FnMut(Event<PressEventData>) + 'static,
+    on_open_local_file: impl FnMut(Event<PressEventData>) + 'static,
     on_reconfigure: impl FnMut(Event<PressEventData>) + 'static,
     on_done: impl FnMut(Event<PressEventData>) + 'static,
 ) -> (Element, Element) {
     let outcome = p.publish_outcome.as_ref();
-    let url = outcome
-        .map(|o| o.upload.url.clone())
-        .unwrap_or_else(|| "Local report generated".to_string());
     let copied = copied_again || outcome.is_some_and(|o| o.copied_to_clipboard);
+    let local_path_text = p
+        .local_report_path
+        .as_ref()
+        .map(|path| path.display().to_string());
 
-    let banner_title = if copied {
-        "Copied to Clipboard"
-    } else {
-        "Uploaded to mclo.gs"
-    };
-
-    let banner_subtitle = if copied {
-        "Diagnostic report uploaded to mclo.gs and the share URL is in your clipboard for Support Ops."
-    } else {
-        outcome
-            .and_then(|o| o.clipboard_error.as_deref())
-            .unwrap_or("Diagnostic report uploaded successfully.")
+    let (banner_tone, banner_title, banner_subtitle, banner_box_text) = match (outcome, &p.upload_error) {
+        (Some(o), _) => {
+            let title = if copied {
+                "Copied to Clipboard"
+            } else {
+                "Uploaded to mclo.gs"
+            };
+            let subtitle = if copied {
+                "Diagnostic report uploaded to mclo.gs and the share URL is in your clipboard for Support Ops.".to_string()
+            } else {
+                o.clipboard_error
+                    .clone()
+                    .unwrap_or_else(|| "Diagnostic report uploaded successfully.".to_string())
+            };
+            (colors::success(), title, subtitle, Some(o.upload.url.clone()))
+        }
+        (None, Some(err)) => {
+            let title = if local_path_text.is_some() {
+                "Upload Failed — Saved Locally"
+            } else {
+                "Upload Failed — Report Preserved"
+            };
+            let subtitle = format!("All benchmark passes completed, but mclo.gs upload failed: {err}");
+            (colors::code_warn(), title, subtitle, local_path_text.clone())
+        }
+        (None, None) => (
+            colors::success(),
+            "Saved Locally",
+            "Diagnostic report generated locally.".to_string(),
+            local_path_text.clone(),
+        ),
     };
 
     let mut passes_col = rect().vertical().width(Size::fill()).spacing(8.);
@@ -1520,8 +1623,8 @@ fn render_completed_view(
                 .padding(Gaps::new_all(14.))
                 .spacing(8.)
                 .corner_radius(rounded(12.))
-                .background(colors::success().with_a(28))
-                .border(border_all_color(1., colors::success().with_a(150)))
+                .background(banner_tone.with_a(28))
+                .border(border_all_color(1., banner_tone.with_a(150)))
                 .child(
                     rect()
                         .horizontal()
@@ -1530,7 +1633,7 @@ fn render_completed_view(
                         .child(
                             Icon::new(IconType::ClipboardCheck)
                                 .size(18.)
-                                .color(colors::success()),
+                                .color(banner_tone),
                         )
                         .child(
                             label()
@@ -1542,11 +1645,11 @@ fn render_completed_view(
                 )
                 .child(
                     label()
-                        .text(banner_subtitle.to_string())
+                        .text(banner_subtitle)
                         .font_size(text_size(12.))
                         .color(colors::fg_secondary()),
                 )
-                .child(
+                .maybe_child(banner_box_text.map(|text| {
                     rect()
                         .width(Size::fill())
                         .padding(Gaps::new_symmetric(8., 12.))
@@ -1555,12 +1658,13 @@ fn render_completed_view(
                         .border(border_all_color(1., colors::component_border()))
                         .child(
                             label()
-                                .text(url)
+                                .text(text)
                                 .font_size(text_size(12.))
                                 .font_weight(FontWeight::MEDIUM)
                                 .color(colors::fg_primary()),
-                        ),
-                ),
+                        )
+                        .into_element()
+                })),
         )
         .maybe_child((!p.bottleneck_insights.is_empty()).then(|| {
             let mut summary_col = card_box(None).child(section_title("Automated Diagnosis Summary"));
@@ -1759,6 +1863,8 @@ fn render_completed_view(
         .into_element();
 
     let has_url = outcome.is_some();
+    let has_preview = p.rendered_preview.is_some();
+    let has_local_file = p.local_report_path.is_some();
     let footer = rect()
         .horizontal()
         .width(Size::fill())
@@ -1778,6 +1884,39 @@ fn render_completed_view(
                     .on_press(on_open_url)
                     .child(Icon::new(IconType::LinkExternal01).size(14.))
                     .text("Open"),
+            )
+        })
+        .maybe(!has_url && has_preview, |el| {
+            el.child(
+                Button::new()
+                    .secondary()
+                    .enabled(!retrying_upload)
+                    .on_press(on_retry_upload)
+                    .text(if retrying_upload {
+                        "Uploading..."
+                    } else {
+                        "Retry Upload"
+                    }),
+            )
+            .child(
+                Button::new()
+                    .secondary()
+                    .on_press(on_copy_report)
+                    .child(Icon::new(IconType::Copy01).size(14.))
+                    .text(if copied_report {
+                        "Report Copied!"
+                    } else {
+                        "Copy Report"
+                    }),
+            )
+        })
+        .maybe(!has_url && has_local_file, |el| {
+            el.child(
+                Button::new()
+                    .secondary()
+                    .on_press(on_open_local_file)
+                    .child(Icon::new(IconType::Folder).size(14.))
+                    .text("Open File"),
             )
         })
         .child(

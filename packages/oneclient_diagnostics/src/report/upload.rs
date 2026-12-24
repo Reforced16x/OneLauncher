@@ -32,6 +32,17 @@ pub enum UploadError {
     Clipboard(String),
 }
 
+impl UploadError {
+    #[must_use]
+    pub fn is_retryable(&self) -> bool {
+        match self {
+            Self::Http(_) => true,
+            Self::ApiRejected { status, .. } => *status == 429 || (500..600).contains(status),
+            _ => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MclogsUploadResult {
     pub id: String,
@@ -525,5 +536,42 @@ mod tests {
             outcome.clipboard_error.as_deref(),
             Some("headless display unavailable")
         );
+    }
+
+    #[test]
+    fn classifies_retryable_upload_errors() {
+        assert!(UploadError::ApiRejected {
+            status: 429,
+            reason: "rate limit".to_string(),
+        }
+        .is_retryable());
+        assert!(UploadError::ApiRejected {
+            status: 500,
+            reason: "internal error".to_string(),
+        }
+        .is_retryable());
+        assert!(UploadError::ApiRejected {
+            status: 503,
+            reason: "unavailable".to_string(),
+        }
+        .is_retryable());
+
+        assert!(!UploadError::EmptyPayload.is_retryable());
+        assert!(!UploadError::MissingUrl.is_retryable());
+        assert!(!UploadError::ApiFailed {
+            reason: "bad content".to_string(),
+        }
+        .is_retryable());
+        assert!(!UploadError::ApiRejected {
+            status: 400,
+            reason: "bad request".to_string(),
+        }
+        .is_retryable());
+        assert!(!UploadError::ApiRejected {
+            status: 413,
+            reason: "too large".to_string(),
+        }
+        .is_retryable());
+        assert!(!UploadError::Clipboard("unavailable".to_string()).is_retryable());
     }
 }

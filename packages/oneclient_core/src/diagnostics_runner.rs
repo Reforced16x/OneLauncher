@@ -335,6 +335,9 @@ pub struct DiagnosticsProgress {
     pub bottleneck_insights: Vec<BottleneckInsight>,
     pub remediation: DiagnosticsRemediationPlan,
     pub publish_outcome: Option<PublishOutcome>,
+    pub local_report_path: Option<PathBuf>,
+    pub upload_error: Option<String>,
+    pub payload_format: PayloadFormat,
     pub rendered_preview: Option<String>,
     pub error: Option<String>,
 }
@@ -358,6 +361,9 @@ impl DiagnosticsProgress {
             bottleneck_insights: Vec::new(),
             remediation: DiagnosticsRemediationPlan::default(),
             publish_outcome: None,
+            local_report_path: None,
+            upload_error: None,
+            payload_format: PayloadFormat::Markdown,
             rendered_preview: None,
             error: None,
         }
@@ -1645,7 +1651,25 @@ pub async fn run_cluster_diagnostics(
         &game_dir,
         original_graphics_backend,
     );
+    progress.payload_format = options.payload_format;
     progress.rendered_preview = payload.render(options.payload_format).ok();
+
+    if let Some(rendered) = progress.rendered_preview.clone() {
+        let report_dir = journal_base_dir.clone();
+        let fmt = options.payload_format;
+        match tokio::task::spawn_blocking(move || save_local_diagnostic_report(&report_dir, &rendered, fmt)).await {
+            Ok(Ok(path)) => {
+                tracing::info!(path = %path.display(), "saved local fallback diagnostic report");
+                progress.local_report_path = Some(path);
+            }
+            Ok(Err(err)) => {
+                tracing::warn!(error = %err, "failed to save local fallback diagnostic report");
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "local fallback diagnostic report task failed");
+            }
+        }
+    }
 
     if options.auto_upload {
         progress.phase = DiagnosticsPhase::UploadingReport;
@@ -1667,6 +1691,7 @@ pub async fn run_cluster_diagnostics(
                 progress.phase = DiagnosticsPhase::Completed;
                 progress.progress_pct = 100.0;
                 progress.publish_outcome = Some(outcome);
+                progress.upload_error = None;
                 progress.status_message = if copied {
                     format!("Diagnostics complete! Uploaded to {url} and copied to clipboard.")
                 } else {
@@ -1682,11 +1707,29 @@ pub async fn run_cluster_diagnostics(
                 notice.link(url).send();
             }
             Some(Err(err)) => {
-                progress.phase = DiagnosticsPhase::Failed;
-                progress.error = Some(err.to_string());
-                progress.status_message = format!(
-                    "All passes completed, but mclo.gs upload failed: {err}"
-                );
+                let err_text = err.to_string();
+                progress.phase = DiagnosticsPhase::Completed;
+                progress.progress_pct = 100.0;
+                progress.upload_error = Some(err_text.clone());
+                progress.error = None;
+                progress.status_message = if progress.local_report_path.is_some() {
+                    "All passes completed, but mclo.gs upload failed. Report saved locally — you can retry upload or copy it below."
+                        .to_string()
+                } else {
+                    "All passes completed, but mclo.gs upload failed. You can retry upload or copy the full report below."
+                        .to_string()
+                };
+
+                let body = match &progress.local_report_path {
+                    Some(path) => format!("mclo.gs upload failed ({err_text}). Saved locally: {}", path.display()),
+                    None => format!("mclo.gs upload failed ({err_text}). Report preserved in modal."),
+                };
+                state
+                    .services
+                    .events
+                    .notify("Performance Diagnostics Ready (Saved Locally)")
+                    .body(body)
+                    .send();
             }
             None => {
                 progress.phase = DiagnosticsPhase::Cancelled;
@@ -2854,11 +2897,7 @@ async fn upload_log_text_to_mclogs(
     let formatted = format!("# OneLauncher Isolated Game Log - {pass_label}\n{trimmed}");
     let sanitized = redact_sensitive_paths(&formatted);
 
-    let outcome = tokio::select! {
-        biased;
-        () = wait_for_cancel(cancel_rx) => return None,
-        res = upload_to_mclogs(&sanitized) => res,
-    };
+    let outcome = upload_to_mclogs_with_retry(&sanitized, cancel_rx, 2).await?;
     match outcome {
         Ok(res) => Some(res.url),
         Err(err) => {
@@ -2923,6 +2962,107 @@ where
     }
 }
 
+fn save_local_diagnostic_report(
+    base_dir: &Path,
+    rendered: &str,
+    format: PayloadFormat,
+) -> std::io::Result<PathBuf> {
+    let dir = base_dir.join("diagnostics-reports");
+    std::fs::create_dir_all(&dir)?;
+    let ext = match format {
+        PayloadFormat::Json => "json",
+        PayloadFormat::Markdown => "md",
+    };
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let path = dir.join(format!("diagnostics-{stamp}.{ext}"));
+    std::fs::write(&path, rendered)?;
+    Ok(path)
+}
+
+async fn upload_to_mclogs_with_retry(
+    content: &str,
+    cancel_rx: &mut watch::Receiver<bool>,
+    max_attempts: usize,
+) -> Option<Result<oneclient_diagnostics::MclogsUploadResult, oneclient_diagnostics::UploadError>> {
+    let attempts = max_attempts.max(1);
+    let mut attempt = 1usize;
+    loop {
+        let res = tokio::select! {
+            biased;
+            () = wait_for_cancel(cancel_rx) => return None,
+            r = upload_to_mclogs(content) => r,
+        };
+        match res {
+            Ok(upload) => return Some(Ok(upload)),
+            Err(err) if attempt < attempts && err.is_retryable() => {
+                let delay = Duration::from_secs(1u64 << (attempt - 1));
+                tracing::warn!(
+                    attempt,
+                    max_attempts = attempts,
+                    delay_secs = delay.as_secs(),
+                    error = %err,
+                    "mclo.gs upload failed with retryable error; retrying"
+                );
+                tokio::select! {
+                    biased;
+                    () = wait_for_cancel(cancel_rx) => return None,
+                    () = tokio::time::sleep(delay) => {}
+                }
+                attempt += 1;
+            }
+            Err(err) => return Some(Err(err)),
+        }
+    }
+}
+
+pub async fn retry_diagnostics_upload(
+    rendered: String,
+    format: PayloadFormat,
+    copy_url: bool,
+) -> Result<PublishOutcome, oneclient_diagnostics::UploadError> {
+    let payload_bytes = rendered.len();
+    let max_attempts = 2usize;
+    let mut attempt = 1usize;
+    let upload = loop {
+        match upload_to_mclogs(&rendered).await {
+            Ok(upload) => break upload,
+            Err(err) if attempt < max_attempts && err.is_retryable() => {
+                tracing::warn!(
+                    attempt,
+                    max_attempts,
+                    error = %err,
+                    "manual retry mclo.gs upload failed with retryable error; retrying once"
+                );
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                attempt += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    };
+
+    let (copied_to_clipboard, clipboard_error) = if copy_url {
+        let url_for_clip = upload.url.clone();
+        match tokio::task::spawn_blocking(move || copy_to_clipboard(&url_for_clip)).await {
+            Ok(Ok(())) => (true, None),
+            Ok(Err(err)) => {
+                tracing::warn!(error = %err, url = %upload.url, "failed to copy mclo.gs URL to clipboard");
+                (false, Some(err.to_string()))
+            }
+            Err(err) => (false, Some(err.to_string())),
+        }
+    } else {
+        (false, None)
+    };
+
+    Ok(PublishOutcome {
+        upload,
+        copied_to_clipboard,
+        clipboard_error,
+        format,
+        payload_bytes,
+    })
+}
+
 async fn publish_report_cancellable(
     payload: &DiagnosticPayload,
     format: PayloadFormat,
@@ -2935,11 +3075,7 @@ async fn publish_report_cancellable(
     };
     let payload_bytes = rendered.len();
 
-    let upload_res = tokio::select! {
-        biased;
-        () = wait_for_cancel(cancel_rx) => return None,
-        res = upload_to_mclogs(&rendered) => res,
-    };
+    let upload_res = upload_to_mclogs_with_retry(&rendered, cancel_rx, 3).await?;
 
     let upload = match upload_res {
         Ok(upload) => upload,
@@ -5096,6 +5232,33 @@ mod tests {
         assert!(!dst.join("OneConfig").join("oversized.bin").exists());
         assert!(!dst.join("saves").exists());
         assert!(!dst.join("logs").exists());
+
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn save_local_diagnostic_report_writes_markdown_and_json_files() {
+        let scratch = std::env::temp_dir().join(format!(
+            "oneclient_local_report_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&scratch);
+
+        let md_path = save_local_diagnostic_report(&scratch, "# Report\nOK\n", PayloadFormat::Markdown)
+            .expect("save markdown");
+        assert!(md_path.is_file());
+        assert_eq!(md_path.extension().and_then(|s| s.to_str()), Some("md"));
+        assert_eq!(
+            md_path.parent().and_then(|p| p.file_name()).and_then(|s| s.to_str()),
+            Some("diagnostics-reports")
+        );
+        assert_eq!(std::fs::read_to_string(&md_path).unwrap(), "# Report\nOK\n");
+
+        let json_path = save_local_diagnostic_report(&scratch, r#"{"ok":true}"#, PayloadFormat::Json)
+            .expect("save json");
+        assert!(json_path.is_file());
+        assert_eq!(json_path.extension().and_then(|s| s.to_str()), Some("json"));
+        assert_eq!(std::fs::read_to_string(&json_path).unwrap(), r#"{"ok":true}"#);
 
         let _ = std::fs::remove_dir_all(&scratch);
     }
