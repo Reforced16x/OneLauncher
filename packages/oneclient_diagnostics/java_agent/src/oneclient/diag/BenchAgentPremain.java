@@ -364,11 +364,16 @@ public final class BenchAgentPremain {
     /**
      * Legacy Forge 1.8.9 Spark registers {@code /sparkc} on {@code ClientCommandHandler.instance}
      * (even in singleplayer), while newer Forge/NeoForge builds register {@code /spark} on the
-     * integrated server. Try {@code ClientCommandHandler} first and fall back to the server.
+     * integrated server. Try direct {@code SparkPlatform.executeCommand} via FML's loaded Spark
+     * mod first (immune to {@code ClientCommandHandler} SRG/mixin issues), then
+     * {@code ClientCommandHandler}, and finally the integrated server.
      */
     private static boolean dispatchForgeSparkCommand(final Object mc, final String subcommand) {
         if (mc == null || subcommand == null || subcommand.length() == 0) {
             return false;
+        }
+        if (tryDispatchDirectForgeSparkMod(mc, subcommand)) {
+            return true;
         }
         try {
             ClassLoader cl = mc.getClass().getClassLoader();
@@ -380,10 +385,10 @@ public final class BenchAgentPremain {
             final Method exec =
                     (handler != null && player != null)
                             ? findCommandMethod(
-                                    handler.getClass(), player, "func_71556_a", "executeCommand")
+                                    handler.getClass(), player, "func_71556_a", "executeCommand", "a")
                             : null;
             if (handler != null && player != null && exec != null) {
-                final String clientCmd = "sparkc " + subcommand;
+                final String clientCmd = "/sparkc " + subcommand;
                 Runnable task =
                         new Runnable() {
                             @Override
@@ -393,6 +398,9 @@ public final class BenchAgentPremain {
                                             exec.invoke(handler, new Object[] {player, clientCmd});
                                     if (res instanceof Integer
                                             && ((Integer) res).intValue() == 0) {
+                                        System.err.println(
+                                                "[OneClient-Diag] Premain ClientCommandHandler returned 0 matches: "
+                                                        + clientCmd);
                                         dispatchForgeServerCommands(mc, "spark " + subcommand);
                                     }
                                 } catch (Throwable err) {
@@ -406,10 +414,233 @@ public final class BenchAgentPremain {
                 if (scheduleOnClientThread(mc, task)) {
                     return true;
                 }
+                System.err.println(
+                        "[OneClient-Diag] Premain ClientCommandHandler skipped: scheduleOnClientThread returned false");
+            } else {
+                System.err.println(
+                        "[OneClient-Diag] Premain ClientCommandHandler lookup incomplete: handler="
+                                + (handler != null)
+                                + " player="
+                                + (player != null)
+                                + " exec="
+                                + (exec != null));
+            }
+        } catch (Throwable err) {
+            System.err.println(
+                    "[OneClient-Diag] Premain ClientCommandHandler Spark dispatch failed: " + err);
+        }
+        return dispatchForgeServerCommands(mc, "spark " + subcommand);
+    }
+
+    private static boolean tryDispatchDirectForgeSparkMod(
+            final Object mc, final String subcommand) {
+        try {
+            ClassLoader cl = mc.getClass().getClassLoader();
+            Class<?> loaderCls =
+                    Class.forName("net.minecraftforge.fml.common.Loader", false, cl);
+            Method instanceMethod = loaderCls.getMethod("instance", new Class<?>[0]);
+            Object loader = instanceMethod.invoke(null, new Object[0]);
+            if (loader == null) {
+                System.err.println(
+                        "[OneClient-Diag] Premain direct Spark mod lookup skipped: Loader.instance() is null");
+                return false;
+            }
+            Method getModList = findZeroArgMethod(loader.getClass(), "getIndexedModList");
+            if (getModList == null) {
+                System.err.println(
+                        "[OneClient-Diag] Premain direct Spark mod lookup skipped: getIndexedModList not found");
+                return false;
+            }
+            Object rawMap = getModList.invoke(loader, new Object[0]);
+            if (!(rawMap instanceof java.util.Map)) {
+                System.err.println(
+                        "[OneClient-Diag] Premain direct Spark mod lookup skipped: indexed mod list is not a Map");
+                return false;
+            }
+            Object container = ((java.util.Map<?, ?>) rawMap).get("spark");
+            if (container == null) {
+                System.err.println(
+                        "[OneClient-Diag] Premain direct Spark mod lookup skipped: spark mod container not found");
+                return false;
+            }
+            Method getMod = findZeroArgMethod(container.getClass(), "getMod");
+            if (getMod == null) {
+                System.err.println(
+                        "[OneClient-Diag] Premain direct Spark mod lookup skipped: ModContainer.getMod not found");
+                return false;
+            }
+            Object mod = getMod.invoke(container, new Object[0]);
+            if (mod == null) {
+                System.err.println(
+                        "[OneClient-Diag] Premain direct Spark mod lookup skipped: spark mod instance is null");
+                return false;
+            }
+            Field pluginField = findAccessibleField(mod.getClass(), "plugin");
+            if (pluginField == null) {
+                System.err.println(
+                        "[OneClient-Diag] Premain direct Spark mod lookup skipped: plugin field not found on "
+                                + mod.getClass().getName());
+                return false;
+            }
+            Object plugin = pluginField.get(mod);
+            if (plugin == null) {
+                System.err.println(
+                        "[OneClient-Diag] Premain direct Spark mod lookup skipped: plugin field is null");
+                return false;
+            }
+            Method getPlatform = findZeroArgMethod(plugin.getClass(), "getPlatform");
+            if (getPlatform == null) {
+                System.err.println(
+                        "[OneClient-Diag] Premain direct Spark mod lookup skipped: getPlatform not found on "
+                                + plugin.getClass().getName());
+                return false;
+            }
+            final Object platform = getPlatform.invoke(plugin, new Object[0]);
+            if (platform == null) {
+                System.err.println(
+                        "[OneClient-Diag] Premain direct Spark mod lookup skipped: SparkPlatform is null");
+                return false;
+            }
+            Object player = readFieldValue(mc, "field_71439_g", "thePlayer");
+            if (player == null) {
+                System.err.println(
+                        "[OneClient-Diag] Premain direct Spark mod lookup skipped: player is null");
+                return false;
+            }
+            Method getSender =
+                    findOneArgMethod(plugin.getClass(), "getCommandSender", player);
+            if (getSender == null) {
+                System.err.println(
+                        "[OneClient-Diag] Premain direct Spark mod lookup skipped: getCommandSender not found on "
+                                + plugin.getClass().getName());
+                return false;
+            }
+            final Object sender = getSender.invoke(plugin, new Object[] {player});
+            if (sender == null) {
+                System.err.println(
+                        "[OneClient-Diag] Premain direct Spark mod lookup skipped: CommandSender is null");
+                return false;
+            }
+            final Method exec =
+                    findSparkExecuteCommandMethod(platform.getClass(), sender);
+            if (exec == null) {
+                System.err.println(
+                        "[OneClient-Diag] Premain direct Spark mod lookup skipped: executeCommand(CommandSender, String[]) not found on "
+                                + platform.getClass().getName());
+                return false;
+            }
+            final String[] args = subcommand.trim().split("\\s+");
+            Runnable task =
+                    new Runnable() {
+                        @Override
+                        public void run() {
+                            try {
+                                exec.invoke(platform, new Object[] {sender, args});
+                                System.out.println(
+                                        "[OneClient-Diag] Premain invoked SparkPlatform.executeCommand directly: "
+                                                + subcommand);
+                            } catch (Throwable err) {
+                                System.err.println(
+                                        "[OneClient-Diag] Premain direct SparkPlatform.executeCommand failed: "
+                                                + err);
+                            }
+                        }
+                    };
+            if (!scheduleOnClientThread(mc, task)) {
+                task.run();
+            }
+            return true;
+        } catch (Throwable err) {
+            System.err.println(
+                    "[OneClient-Diag] Premain direct Spark mod lookup skipped: " + err);
+            return false;
+        }
+    }
+
+    private static Method findOneArgMethod(Class<?> startCls, String methodName, Object arg) {
+        Class<?> cur = startCls;
+        while (cur != null) {
+            try {
+                Method[] methods = cur.getDeclaredMethods();
+                for (int i = 0; i < methods.length; i++) {
+                    Method m = methods[i];
+                    Class<?>[] pts = m.getParameterTypes();
+                    if (methodName.equals(m.getName())
+                            && pts.length == 1
+                            && pts[0].isInstance(arg)) {
+                        try {
+                            m.setAccessible(true);
+                            return m;
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            cur = cur.getSuperclass();
+        }
+        try {
+            Method[] methods = startCls.getMethods();
+            for (int i = 0; i < methods.length; i++) {
+                Method m = methods[i];
+                Class<?>[] pts = m.getParameterTypes();
+                if (methodName.equals(m.getName())
+                        && pts.length == 1
+                        && pts[0].isInstance(arg)) {
+                    try {
+                        m.setAccessible(true);
+                        return m;
+                    } catch (Throwable ignored) {
+                    }
+                }
             }
         } catch (Throwable ignored) {
         }
-        return dispatchForgeServerCommands(mc, "spark " + subcommand);
+        return null;
+    }
+
+    private static Method findSparkExecuteCommandMethod(Class<?> startCls, Object sender) {
+        Class<?> cur = startCls;
+        while (cur != null) {
+            try {
+                Method[] methods = cur.getDeclaredMethods();
+                for (int i = 0; i < methods.length; i++) {
+                    Method m = methods[i];
+                    Class<?>[] pts = m.getParameterTypes();
+                    if ("executeCommand".equals(m.getName())
+                            && pts.length == 2
+                            && pts[0].isInstance(sender)
+                            && pts[1] == String[].class) {
+                        try {
+                            m.setAccessible(true);
+                            return m;
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            cur = cur.getSuperclass();
+        }
+        try {
+            Method[] methods = startCls.getMethods();
+            for (int i = 0; i < methods.length; i++) {
+                Method m = methods[i];
+                Class<?>[] pts = m.getParameterTypes();
+                if ("executeCommand".equals(m.getName())
+                        && pts.length == 2
+                        && pts[0].isInstance(sender)
+                        && pts[1] == String[].class) {
+                    try {
+                        m.setAccessible(true);
+                        return m;
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
     }
 
     private static void lockForgeLegacyScene(Object mc) {
@@ -590,16 +821,40 @@ public final class BenchAgentPremain {
     private static Method findCommandMethod(
             Class<?> startCls, Object sender, String... methodNames) {
         for (int i = 0; i < methodNames.length; i++) {
+            boolean requireIntReturn = "a".equals(methodNames[i]);
             Class<?> cur = startCls;
             while (cur != null) {
-                Method[] methods = cur.getDeclaredMethods();
+                try {
+                    Method[] methods = cur.getDeclaredMethods();
+                    for (int j = 0; j < methods.length; j++) {
+                        Method m = methods[j];
+                        Class<?>[] pts = m.getParameterTypes();
+                        if (methodNames[i].equals(m.getName())
+                                && pts.length == 2
+                                && pts[0].isInstance(sender)
+                                && pts[1] == String.class
+                                && (!requireIntReturn || m.getReturnType() == int.class)) {
+                            try {
+                                m.setAccessible(true);
+                                return m;
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+                cur = cur.getSuperclass();
+            }
+            try {
+                Method[] methods = startCls.getMethods();
                 for (int j = 0; j < methods.length; j++) {
                     Method m = methods[j];
                     Class<?>[] pts = m.getParameterTypes();
                     if (methodNames[i].equals(m.getName())
                             && pts.length == 2
                             && pts[0].isInstance(sender)
-                            && pts[1] == String.class) {
+                            && pts[1] == String.class
+                            && (!requireIntReturn || m.getReturnType() == int.class)) {
                         try {
                             m.setAccessible(true);
                             return m;
@@ -607,7 +862,7 @@ public final class BenchAgentPremain {
                         }
                     }
                 }
-                cur = cur.getSuperclass();
+            } catch (Throwable ignored) {
             }
         }
         return null;
