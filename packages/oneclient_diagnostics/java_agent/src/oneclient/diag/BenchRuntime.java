@@ -1497,10 +1497,17 @@ public final class BenchRuntime {
             Object levelId =
                     storage != null
                             ? invokeZeroArgAny(storage, "getLevelId", "method_27005")
-                            // Before 1.16 (incl. Ornithe 1.8.9 `m_40564110` / `f_03953195`)
-                            : invokeZeroArgAny(server, "getLevelIdName", "method_3865", "m_40564110");
+                            // Before 1.16 (Ornithe 1.8.9 m_70179823/f_72078420 (folderName),
+                            // m_65157856/f_99410319 (worldName))
+                            : invokeZeroArgAny(
+                                    server,
+                                    "getLevelIdName",
+                                    "method_3865",
+                                    "m_70179823",
+                                    "m_65157856");
             if (levelId == null) {
-                Field folderField = findAccessibleField(server.getClass(), "f_03953195");
+                Field folderField =
+                        findAccessibleField(server.getClass(), "f_72078420", "f_99410319");
                 if (folderField != null) {
                     levelId = folderField.get(server);
                 }
@@ -1537,12 +1544,23 @@ public final class BenchRuntime {
 
     private static boolean tryDispatchSparkCommand(Object mc, String command) {
         ClassLoader cl = mc.getClass().getClassLoader();
-        return cl != null
-                && cl.getResource("me/lucko/spark/common/SparkPlatform.class") != null
-                && dispatchServerCommand(mc, command);
+        if (cl == null || cl.getResource("me/lucko/spark/common/SparkPlatform.class") == null) {
+            diagInfo(
+                    "[OneClient-Diag] Spark not detected on classpath; skipping command: "
+                            + command);
+            return false;
+        }
+        boolean ok = dispatchServerCommand(mc, command);
+        if (ok) {
+            diagInfo("[OneClient-Diag] Dispatched Spark command: " + command);
+        } else {
+            diagErr("[OneClient-Diag] Failed to dispatch Spark command: " + command);
+        }
+        return ok;
     }
 
     private static boolean dispatchServerCommand(Object mc, final String command) {
+        final boolean isSparkCmd = command != null && command.startsWith("spark ");
         try {
             final Object server = resolveSingleplayerServer(mc);
             if (server == null) {
@@ -1562,6 +1580,13 @@ public final class BenchRuntime {
                                                         "createCommandSourceStack",
                                                         "method_3739");
                                         if (commands == null || sourceStack == null) {
+                                            if (isSparkCmd) {
+                                                diagErr(
+                                                        "[OneClient-Diag] Spark command failed: commands="
+                                                                + (commands != null)
+                                                                + " sourceStack="
+                                                                + (sourceStack != null));
+                                            }
                                             return;
                                         }
                                         Method perform =
@@ -1574,8 +1599,17 @@ public final class BenchRuntime {
                                                         "method_9249");
                                         if (perform != null) {
                                             perform.invoke(commands, sourceStack, command);
+                                        } else if (isSparkCmd) {
+                                            diagErr(
+                                                    "[OneClient-Diag] Spark command failed: perform method not found on "
+                                                            + commands.getClass().getName());
                                         }
-                                    } catch (Throwable ignored) {
+                                    } catch (Throwable err) {
+                                        if (isSparkCmd) {
+                                            diagErr(
+                                                    "[OneClient-Diag] Spark command threw: "
+                                                            + err);
+                                        }
                                     }
                                 });
                 return true;
@@ -1583,6 +1617,11 @@ public final class BenchRuntime {
                 Method addScheduledTask =
                         findRunnableOneArgMethod(server.getClass(), "m_78135006");
                 if (addScheduledTask == null) {
+                    if (isSparkCmd) {
+                        diagErr(
+                                "[OneClient-Diag] Spark command failed: addScheduledTask (m_78135006) not found on "
+                                        + server.getClass().getName());
+                    }
                     return false;
                 }
                 Runnable task =
@@ -1597,21 +1636,43 @@ public final class BenchRuntime {
                                     }
                                 }
                                 if (cmdMgr == null) {
+                                    if (isSparkCmd) {
+                                        diagErr(
+                                                "[OneClient-Diag] Spark command failed: command manager (m_27636421/f_64434672) is null on "
+                                                        + server.getClass().getName());
+                                    }
                                     return;
                                 }
                                 Method execMethod =
                                         findCommandMethod(
                                                 cmdMgr.getClass(), server, "m_64252524");
                                 if (execMethod != null) {
-                                    execMethod.invoke(cmdMgr, server, command);
+                                    Object res = execMethod.invoke(cmdMgr, server, command);
+                                    if (isSparkCmd
+                                            && res instanceof Integer
+                                            && ((Integer) res).intValue() == 0) {
+                                        diagErr(
+                                                "[OneClient-Diag] Spark command returned 0 matches: "
+                                                        + command);
+                                    }
+                                } else if (isSparkCmd) {
+                                    diagErr(
+                                            "[OneClient-Diag] Spark command failed: execute method (m_64252524) not found on "
+                                                    + cmdMgr.getClass().getName());
                                 }
-                            } catch (Throwable ignored) {
+                            } catch (Throwable err) {
+                                if (isSparkCmd) {
+                                    diagErr("[OneClient-Diag] Spark command threw: " + err);
+                                }
                             }
                         };
                 addScheduledTask.invoke(server, task);
                 return true;
             }
-        } catch (Throwable ignored) {
+        } catch (Throwable err) {
+            if (isSparkCmd) {
+                diagErr("[OneClient-Diag] Spark command dispatch error: " + err);
+            }
             return false;
         }
     }
